@@ -100,7 +100,7 @@ class Phase9AckAndManualHandshakeTest {
                 lastMessage = "READY",
                 lastMessageTimestamp = 1000L,
                 handshakeStatus = "READY",
-                defaultSubscriptionId = null,
+                defaultSubscriptionId = 1,
                 rejectedAt = null,
                 currentRequestId = reqId,
                 peerIdentityKeyBase64 = peerIdentityB64,
@@ -497,7 +497,6 @@ class Phase9AckAndManualHandshakeTest {
     }
 
     @Test
-    @Config(sdk = [30], manifest = Config.NONE)
     fun test_handshake_packet_codec_bounds_and_divideMessage_compatibility() {
         val initRes = aliceHandshake.createInitRequest(fixedTimestamp = 1700000000000L)
         assertTrue(initRes.smsPayload.length <= HandshakePacketCodec.MAX_HANDSHAKE_PACKET_CHARS)
@@ -519,7 +518,7 @@ class Phase9AckAndManualHandshakeTest {
         assertTrue(HandshakePacketCodec.decode(ackPayload) is HandshakePacket.Ack)
 
         // Verify ChatMessageCodec 1-based chunking + SmsManager.divideMessage() single-segment fit
-        val smsManager = SmsManager.getDefault()
+        val smsManager = SmsManager.getSmsManagerForSubscriptionId(1)
         val packets = MessageChunkManager.fragmentCiphertext(
             conversationId = "0123456789abcdef",
             messageId = "fedcba9876543210",
@@ -855,7 +854,7 @@ class Phase9AckAndManualHandshakeTest {
                 lastMessage = "S2",
                 lastMessageTimestamp = 1000L,
                 handshakeStatus = "READY",
-                defaultSubscriptionId = null,
+                defaultSubscriptionId = 1,
                 rejectedAt = null,
                 currentRequestId = "W_REQ_2",
                 peerIdentityKeyBase64 = peerKeyB64,
@@ -945,11 +944,17 @@ class Phase9AckAndManualHandshakeTest {
     }
 
     @Test
-    @Config(sdk = [30], manifest = Config.NONE)
     fun test_coordinator_duplicate_confirm1_after_s2_promotion_recovers_ack1_without_mutating_s1_or_s2() = runBlocking {
         val convId = "conv_coord_dup_c1"
         val phone = "+967770000060"
         val aliceIdB64 = b64(aliceIdentity.getPublicIdentityKey())
+        Shadows.shadowOf(context as android.app.Application).grantPermissions(android.Manifest.permission.READ_PHONE_STATE)
+        val subInfo = org.robolectric.shadows.ShadowSubscriptionManager.SubscriptionInfoBuilder.newBuilder()
+            .setId(1)
+            .setSimSlotIndex(0)
+            .buildSubscriptionInfo()
+        Shadows.shadowOf(context.getSystemService(android.telephony.SubscriptionManager::class.java))
+            .setActiveSubscriptionInfoList(listOf(subInfo))
 
         // 1. Seed Bob READY(S1) in AUTO_SMS mode with ACK1 & K_conf1
         val kConf1 = ByteArray(32) { 0x31 }
@@ -970,7 +975,7 @@ class Phase9AckAndManualHandshakeTest {
                 lastMessage = "READY",
                 lastMessageTimestamp = 1000L,
                 handshakeStatus = "READY",
-                defaultSubscriptionId = null,
+                defaultSubscriptionId = 1,
                 rejectedAt = null,
                 currentRequestId = "W_S1_C1",
                 peerIdentityKeyBase64 = aliceIdB64,
@@ -1032,7 +1037,7 @@ class Phase9AckAndManualHandshakeTest {
         assertNotNull(ack2Before)
 
         // 3. Clear ShadowSmsManager, then pass duplicate CONFIRM1 in AUTO_SMS after S2 promotion
-        val shadowSmsManager = Shadows.shadowOf(SmsManager.getDefault())
+        val shadowSmsManager = Shadows.shadowOf(SmsManager.getSmsManagerForSubscriptionId(1))
         shadowSmsManager.clearLastSentTextMessageParams()
 
         coordinator.handleIncomingHandshakePacket(confirm1Pkt, phone)
