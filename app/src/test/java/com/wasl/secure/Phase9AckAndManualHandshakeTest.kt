@@ -497,7 +497,7 @@ class Phase9AckAndManualHandshakeTest {
     }
 
     @Test
-    @Config(sdk = [33], manifest = Config.NONE)
+    @Config(sdk = [30], manifest = Config.NONE)
     fun test_handshake_packet_codec_bounds_and_divideMessage_compatibility() {
         val initRes = aliceHandshake.createInitRequest(fixedTimestamp = 1700000000000L)
         assertTrue(initRes.smsPayload.length <= HandshakePacketCodec.MAX_HANDSHAKE_PACKET_CHARS)
@@ -945,7 +945,7 @@ class Phase9AckAndManualHandshakeTest {
     }
 
     @Test
-    @Config(sdk = [33], manifest = Config.NONE)
+    @Config(sdk = [30], manifest = Config.NONE)
     fun test_coordinator_duplicate_confirm1_after_s2_promotion_recovers_ack1_without_mutating_s1_or_s2() = runBlocking {
         val convId = "conv_coord_dup_c1"
         val phone = "+967770000060"
