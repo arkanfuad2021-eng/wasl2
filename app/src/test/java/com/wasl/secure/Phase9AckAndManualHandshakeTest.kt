@@ -608,7 +608,7 @@ class Phase9AckAndManualHandshakeTest {
             handshakeDao = db.handshakeDao(),
             conversationId = convId,
             rekeyRequestId = req2Id,
-            ourEphemeralPublicKeyBase64 = b64(bobResp2.ourEphemeralKeyPair.publicKey),
+            ourEphemeralPublicKeyBase64 = b64(bobResp2.packet.ephemeralPublicKey),
             sharedPacketConvId = bobResp2.sharedPacketConvId,
             sessionKeyBase64 = b64(bobResp2.sessionKeys.outboundKey),
             inboundSessionKeyBase64 = b64(bobResp2.sessionKeys.inboundKey),
@@ -626,9 +626,9 @@ class Phase9AckAndManualHandshakeTest {
         assertEquals(5L, s1Slot.counter)
 
         // 3. Alice processes RESP2 -> generates CONFIRM2, Bob verifies & promotes to READY(S2)
-        val aliceConfirm2 = aliceHandshake.processResponseAndConfirm(
-            packet = bobResp2.packet,
-            expectedPeerIdentityKey = bobIdentity.getPublicIdentityKey()
+        assertTrue(bobIdentity.getPublicIdentityKey().contentEquals(bobResp2.packet.identityPublicKey))
+        val aliceConfirm2 = aliceHandshake.processResponse(
+            packet = bobResp2.packet
         )
         assertTrue(bobHandshake.verifyConfirm(aliceConfirm2.packet, bobResp2.sessionKeys.confirmationKey))
         val (_, ack2Payload) = bobHandshake.createAckPacket(
@@ -785,6 +785,7 @@ class Phase9AckAndManualHandshakeTest {
             timestamp = 1000L,
             status = "DECRYPTED",
             simSubscriptionId = null,
+            nonceBase64 = null,
             sessionPacketConvId = "3333333333333333",
             handshakeRequestId = "W_REQ_ACK1"
         )
@@ -811,6 +812,7 @@ class Phase9AckAndManualHandshakeTest {
                 status = "SENDING",
                 simSubscriptionId = null,
                 totalParts = 2,
+                nonceBase64 = null,
                 currentAttemptId = "0001",
                 sessionPacketConvId = "3333333333333333",
                 handshakeRequestId = "W_REQ_ACK1"
@@ -1012,9 +1014,9 @@ class Phase9AckAndManualHandshakeTest {
         val acceptRes = coordinator.acceptIncomingRequest(convId, req2Id)
         assertTrue(acceptRes.isSuccess)
         val resp2Pkt = HandshakePacketCodec.decode(acceptRes.getOrThrow()) as HandshakePacket.Response
-        val aliceConfirm2 = aliceHandshake.processResponseAndConfirm(
-            packet = resp2Pkt,
-            expectedPeerIdentityKey = bobIdentity.getPublicIdentityKey()
+        assertTrue(bobIdentity.getPublicIdentityKey().contentEquals(resp2Pkt.identityPublicKey))
+        val aliceConfirm2 = aliceHandshake.processResponse(
+            packet = resp2Pkt
         )
         coordinator.handleIncomingHandshakePacket(aliceConfirm2.packet, phone)
 
@@ -1120,7 +1122,7 @@ class Phase9AckAndManualHandshakeTest {
             aliceIdentity.getPublicIdentityKey(),
             init2Pkt.ephemeralPublicKey,
             bobIdentity.getPublicIdentityKey(),
-            bobResp2.ourEphemeralKeyPair.publicKey
+            bobResp2.packet.ephemeralPublicKey
         )
         val (validAck2, _) = bobHandshake.createAckPacket(
             requestId = req2Id,
@@ -1261,6 +1263,7 @@ class Phase9AckAndManualHandshakeTest {
                 simSubscriptionId = null,
                 totalParts = 2,
                 deliveredParts = 0,
+                nonceBase64 = null,
                 attemptCount = 1,
                 currentAttemptId = "0001",
                 sessionPacketConvId = "abababababababab",
