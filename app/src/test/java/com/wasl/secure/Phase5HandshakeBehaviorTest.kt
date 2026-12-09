@@ -159,6 +159,18 @@ class Phase5HandshakeBehaviorTest {
             isAccessible = true
             set(app, handshakeManager)
         }
+        val appContext = RuntimeEnvironment.getApplication()
+        val coordinator = com.wasl.secure.telephony.HandshakeSessionCoordinator(
+            context = appContext,
+            database = database,
+            handshakeManager = handshakeManager,
+            simCardManager = com.wasl.secure.telephony.SimCardManager(appContext, database),
+            smsSender = com.wasl.secure.telephony.WaslSmsSender(appContext, database)
+        )
+        WaslApplication::class.java.getDeclaredField("handshakeSessionCoordinator").apply {
+            isAccessible = true
+            set(app, coordinator)
+        }
         return app
     }
 

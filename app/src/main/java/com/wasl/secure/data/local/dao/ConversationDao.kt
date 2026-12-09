@@ -2099,7 +2099,8 @@ interface ConversationDao {
         sendStatus: String,
         payload: String,
         lastMsg: String,
-        timestamp: Long
+        timestamp: Long,
+        peerEphemeralPublicKeyBase64: String? = null
     ) {
         val conv = getConversationById(conversationId)
             ?: throw AtomicTransactionAbortedException("Conversation not found: $conversationId")
@@ -2131,7 +2132,8 @@ interface ConversationDao {
         val reqUpdated = handshakeDao.markOutgoingResponseProcessedIfWaiting(
             requestId = requestId,
             conversationId = conversationId,
-            newStatus = nextHandshakeStatus
+            newStatus = nextHandshakeStatus,
+            peerEphemeralPublicKeyBase64 = peerEphemeralPublicKeyBase64
         )
         if (reqUpdated != 1) {
             throw AtomicTransactionAbortedException("Failed to update outgoing request $requestId to $nextHandshakeStatus")
@@ -2717,7 +2719,8 @@ interface ConversationDao {
         sendAttemptId: String?,
         totalParts: Int,
         sendStatus: String,
-        payload: String
+        payload: String,
+        peerEphemeralPublicKeyBase64: String? = null
     ) {
         val conv = getConversationById(conversationId)
             ?: throw AtomicTransactionAbortedException("Conversation not found: $conversationId")
@@ -2749,7 +2752,8 @@ interface ConversationDao {
         val reqUpdated = handshakeDao.markOutgoingResponseProcessedIfWaiting(
             requestId = requestId,
             conversationId = conversationId,
-            newStatus = nextRekeyStatus
+            newStatus = nextRekeyStatus,
+            peerEphemeralPublicKeyBase64 = peerEphemeralPublicKeyBase64
         )
         if (reqUpdated != 1) {
             throw AtomicTransactionAbortedException("Failed to update outgoing rekey request $requestId to $nextRekeyStatus")

@@ -218,6 +218,7 @@ interface HandshakeDao {
         UPDATE handshake_requests
         SET status = :newStatus,
             rejectedAt = NULL,
+            peerEphemeralPublicKeyBase64 = COALESCE(:peerEphemeralPublicKeyBase64, peerEphemeralPublicKeyBase64),
             ephemeralPrivateKeyBase64 = NULL
         WHERE requestId = :requestId
           AND conversationId = :conversationId
@@ -228,7 +229,8 @@ interface HandshakeDao {
     suspend fun markOutgoingResponseProcessedIfWaiting(
         requestId: String,
         conversationId: String,
-        newStatus: String
+        newStatus: String,
+        peerEphemeralPublicKeyBase64: String? = null
     ): Int
 
     @Query(

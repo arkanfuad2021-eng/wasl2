@@ -710,6 +710,7 @@ class HandshakeSessionCoordinator(
         val sendStatus = if (isManual) "MANUAL_PENDING" else "SENDING"
         val totalParts = if (isManual) 0 else countSmsParts(confirmResult.smsPayload, effectiveSubId)
 
+        val peerEphB64 = Base64.encodeToString(packet.ephemeralPublicKey, Base64.NO_WRAP)
         if (isS2) {
             database.conversationDao().installInitiatorRekeyResponseAtomic(
                 handshakeDao = database.handshakeDao(),
@@ -724,7 +725,8 @@ class HandshakeSessionCoordinator(
                 sendAttemptId = sendAttemptId,
                 totalParts = totalParts,
                 sendStatus = sendStatus,
-                payload = confirmResult.smsPayload
+                payload = confirmResult.smsPayload,
+                peerEphemeralPublicKeyBase64 = peerEphB64
             )
         } else {
             database.conversationDao().installInitiatorResponseSessionAtomic(
@@ -742,7 +744,8 @@ class HandshakeSessionCoordinator(
                 sendStatus = sendStatus,
                 payload = confirmResult.smsPayload,
                 lastMsg = if (isManual) "⏳ اعرض حزمة التأكيد يدوياً وانتظر ACK" else "🔒 جاري إرسال تأكيد المصافحة...",
-                timestamp = now
+                timestamp = now,
+                peerEphemeralPublicKeyBase64 = peerEphB64
             )
         }
 

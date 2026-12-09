@@ -507,7 +507,8 @@ class Phase9AckAndManualHandshakeTest {
         assertTrue(rejNormPayload.length <= 230)
         assertEquals(7, rejNormPayload.split(":").size)
 
-        val (_, rejTiePayload) = bobHandshake.createTieBreakRejectPacket("W_LOSER_1234", initRes.packet, fixedTimestamp = 1700000002000L)
+        val bobInitForTie = bobHandshake.createInitRequest(fixedTimestamp = 1700000001500L)
+        val (_, rejTiePayload) = bobHandshake.createTieBreakRejectPacket("W_LOSER_1234", bobInitForTie.packet, fixedTimestamp = 1700000002000L)
         assertTrue(rejTiePayload.length <= HandshakePacketCodec.MAX_HANDSHAKE_PACKET_CHARS)
         assertEquals(11, rejTiePayload.split(":").size)
 
@@ -1012,7 +1013,7 @@ class Phase9AckAndManualHandshakeTest {
         )
         coordinator.handleIncomingHandshakePacket(init2.packet, phone)
         val acceptRes = coordinator.acceptIncomingRequest(convId, req2Id)
-        assertTrue(acceptRes.isSuccess)
+        assertTrue("acceptIncomingRequest failed: ${acceptRes.exceptionOrNull()?.stackTraceToString()}", acceptRes.isSuccess)
         val resp2Pkt = HandshakePacketCodec.decode(acceptRes.getOrThrow()) as HandshakePacket.Response
         assertTrue(bobIdentity.getPublicIdentityKey().contentEquals(resp2Pkt.identityPublicKey))
         val aliceConfirm2 = aliceHandshake.processResponse(
