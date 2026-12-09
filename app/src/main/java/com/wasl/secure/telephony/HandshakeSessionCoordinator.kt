@@ -94,8 +94,10 @@ class HandshakeSessionCoordinator(
             for (attempt in 1..HandshakeStateMachine.MAX_REQUEST_ID_GENERATION_ATTEMPTS) {
                 val initResult = handshakeManager.createInitRequest(fixedTimestamp = now)
                 val reqId = initResult.packet.requestId
-                val ourEphPrivB64 = Base64.encodeToString(initResult.ephemeralKeyPair.privateKey, Base64.NO_WRAP)
-                val ourEphPubB64 = Base64.encodeToString(initResult.ephemeralKeyPair.publicKey, Base64.NO_WRAP)
+                val ourEphKeyPair = handshakeManager.getEphemeralKeyPair(reqId)
+                    ?: throw IllegalStateException("Missing ephemeral key pair for $reqId")
+                val ourEphPrivB64 = Base64.encodeToString(ourEphKeyPair.privateKey, Base64.NO_WRAP)
+                val ourEphPubB64 = Base64.encodeToString(initResult.packet.ephemeralPublicKey, Base64.NO_WRAP)
                 val sendAttemptId = if (isManual) null else WaslSmsSender.generate16HexId()
                 val sendStatus = if (isManual) "MANUAL_PENDING" else "SENDING"
                 val actualParts = if (isManual) 0 else countSmsParts(initResult.smsPayload, effectiveSubId)
@@ -203,7 +205,7 @@ class HandshakeSessionCoordinator(
             val outKeyB64 = Base64.encodeToString(respResult.sessionKeys.outboundKey, Base64.NO_WRAP)
             val inKeyB64 = Base64.encodeToString(respResult.sessionKeys.inboundKey, Base64.NO_WRAP)
             val confKeyB64 = Base64.encodeToString(respResult.sessionKeys.confirmationKey, Base64.NO_WRAP)
-            val ourEphPubB64 = Base64.encodeToString(respResult.ourEphemeralKeyPair.publicKey, Base64.NO_WRAP)
+            val ourEphPubB64 = Base64.encodeToString(respResult.packet.ephemeralPublicKey, Base64.NO_WRAP)
             val sendAttemptId = if (isManual) null else WaslSmsSender.generate16HexId()
             val sendStatus = if (isManual) "MANUAL_PENDING" else "SENDING"
             val totalParts = if (isManual) 0 else countSmsParts(respResult.smsPayload, effectiveSubId)
@@ -451,7 +453,7 @@ class HandshakeSessionCoordinator(
             // Simultaneous outgoing S2 WAITING -> TIEBREAK
             if (conv.activeRekeyRequestId != null && conv.activeRekeyStatus == "WAITING") {
                 val ourIdKey = handshakeManager.getPublicIdentityKey()
-                val cmp = handshakeManager.compareIdentityKeys(ourIdKey, packet.identityPublicKey)
+                val cmp = HandshakeManager.compareIdentityKeys(ourIdKey, packet.identityPublicKey)
                 val winningData = WinningInitAdoptionData(
                     requestId = packet.requestId,
                     phoneNumber = conv.phoneNumber,
@@ -559,7 +561,7 @@ class HandshakeSessionCoordinator(
             val currentReq = database.handshakeDao().getByRequestId(conv.currentRequestId)
             if (currentReq != null && !currentReq.isIncoming && currentReq.status == "WAITING") {
                 val ourIdKey = handshakeManager.getPublicIdentityKey()
-                val cmp = handshakeManager.compareIdentityKeys(ourIdKey, packet.identityPublicKey)
+                val cmp = HandshakeManager.compareIdentityKeys(ourIdKey, packet.identityPublicKey)
                 val winningData = WinningInitAdoptionData(
                     requestId = packet.requestId,
                     phoneNumber = conv.phoneNumber,
@@ -684,10 +686,14 @@ class HandshakeSessionCoordinator(
             Curve25519Engine.KeyPairBytes(it, Curve25519Engine.getX25519PublicKeyFromPrivateKey(it))
         }
 
+        val expectedPeerKey = conv.peerIdentityKeyBase64?.let { Base64.decode(it, Base64.NO_WRAP) }
+        if (expectedPeerKey != null && !expectedPeerKey.contentEquals(packet.identityPublicKey)) {
+            return
+        }
+
         val confirmResult = try {
-            handshakeManager.processResponseAndConfirm(
+            handshakeManager.processResponse(
                 packet = packet,
-                expectedPeerIdentityKey = conv.peerIdentityKeyBase64?.let { Base64.decode(it, Base64.NO_WRAP) },
                 persistedOurEphemeralKeyPair = ourEphKeyPair
             )
         } catch (_: Exception) {

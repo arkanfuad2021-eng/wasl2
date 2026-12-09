@@ -28,6 +28,8 @@ class HandshakeManager(
         }
     }
 
+    fun getPublicIdentityKey(): ByteArray = identityManager.getPublicIdentityKey()
+
     fun getEphemeralKeyPair(requestId: String): Curve25519Engine.KeyPairBytes? {
         return synchronized(keyCacheLock) {
             activeEphemeralKeys[requestId]

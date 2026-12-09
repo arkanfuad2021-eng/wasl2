@@ -49,20 +49,6 @@ private suspend fun runCheckingSharedPacketConvIdCollision(
             )
         }
         throw e
-    } catch (e: net.sqlcipher.database.SQLiteConstraintException) {
-        val isSharedCollision = e.message?.contains("sharedPacketConvId", ignoreCase = true) == true ||
-            conversationDao.countOtherConversationsWithSharedPacketConvId(
-                excludeConversationId,
-                sharedPacketConvId
-            ) > 0
-        if (isSharedCollision) {
-            throw SharedPacketConvIdCollisionException(
-                sharedPacketConvId = sharedPacketConvId,
-                message = "SQLCipher unique sharedPacketConvId collision ($sharedPacketConvId): ${e.message}",
-                cause = e
-            )
-        }
-        throw e
     }
 }
 
@@ -90,9 +76,7 @@ data class WinningInitAdoptionData(
 fun Throwable.isSqliteConstraintException(): Boolean {
     var current: Throwable? = this
     while (current != null) {
-        if (current is android.database.sqlite.SQLiteConstraintException ||
-            current is net.sqlcipher.database.SQLiteConstraintException
-        ) {
+        if (current is android.database.sqlite.SQLiteConstraintException) {
             return true
         }
         current = current.cause
@@ -109,10 +93,6 @@ private suspend fun insertNewStrictOrAbort(
     } catch (e: android.database.sqlite.SQLiteConstraintException) {
         throw AtomicTransactionAbortedException(
             "Constraint failure inserting request ${request.requestId}: ${e.message}"
-        ).apply { initCause(e) }
-    } catch (e: net.sqlcipher.database.SQLiteConstraintException) {
-        throw AtomicTransactionAbortedException(
-            "SQLCipher constraint failure inserting request ${request.requestId}: ${e.message}"
         ).apply { initCause(e) }
     }
 }
