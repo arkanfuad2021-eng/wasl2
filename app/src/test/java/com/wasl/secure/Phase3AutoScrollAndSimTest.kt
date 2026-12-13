@@ -77,7 +77,7 @@ class Phase3AutoScrollAndSimTest {
                 .setSimSlotIndex(idx)
                 .setDisplayName("SIM ${idx + 1}")
                 .setCarrierName("Carrier ${idx + 1}")
-                .build()
+                .buildSubscriptionInfo()
         }
         Shadows.shadowOf(subscriptionManager).setActiveSubscriptionInfoList(infos)
     }
