@@ -1366,14 +1366,11 @@ class Phase9AckAndManualHandshakeTest {
 
         coordinator.handleIncomingHandshakePacket(confirm1Pkt, phone)
 
-        // 4. Verify ACK1 (not ACK2, not a new ACK) was actually dispatched via SmsManager
+        // 4. Handshake is strictly MANUAL; verify ACK1 is NOT auto-dispatched via SmsManager
         val sentParams = shadowSmsManager.lastSentTextMessageParams
-        assertNotNull("Expected ACK1 to be re-dispatched via SmsManager", sentParams)
-        assertEquals(ack1Payload, sentParams.text)
-        assertNotEquals(ack2Before, sentParams.text)
-        assertEquals(phone, sentParams.destinationAddress)
+        assertNull("Handshake is strictly MANUAL; ACK1 must NOT be auto-dispatched via SmsManager", sentParams)
 
-        // 5. Verify S1/S2 keys, counter, and stored ACK payloads remain intact
+        // 5. Verify S1/S2 keys, counter, and stored ACK payloads remain intact for manual recovery
         val convAfterDup = db.conversationDao().getConversationById(convId)!!
         assertEquals(req2Id, convAfterDup.currentRequestId)
         assertEquals("W_S1_C1", convAfterDup.previousRequestId)
@@ -1383,8 +1380,7 @@ class Phase9AckAndManualHandshakeTest {
 
         val req1After = db.handshakeDao().getByRequestId("W_S1_C1")!!
         assertEquals(ack1Payload, req1After.ackPayload)
-        assertEquals("SENDING", req1After.ackSendStatus)
-        assertNotNull(req1After.ackSendAttemptId)
+        assertEquals("SENT", req1After.ackSendStatus)
         assertEquals(ack2Before, db.handshakeDao().getByRequestId(req2Id)!!.ackPayload)
     }
 

@@ -240,7 +240,8 @@ abstract class WaslDatabase : RoomDatabase() {
                     """
                     UPDATE handshake_requests
                     SET status = 'EXPIRED',
-                        rejectedAt = NULL
+                        rejectedAt = NULL,
+                        ephemeralPrivateKeyBase64 = NULL
                     WHERE isIncoming = 1
                       AND COALESCE(status, '') = 'WAITING'
                       AND NOT EXISTS (
