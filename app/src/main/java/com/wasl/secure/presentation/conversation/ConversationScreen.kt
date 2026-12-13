@@ -34,7 +34,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.AlertDialog
@@ -63,6 +63,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wasl.secure.R
@@ -72,6 +73,7 @@ import com.wasl.secure.core.theme.WaslAmberPending
 import com.wasl.secure.core.theme.WaslEmeraldActive
 import com.wasl.secure.core.theme.WaslRoseReject
 import com.wasl.secure.core.theme.WaslTealPrimary
+import com.wasl.secure.core.theme.isPhoneNumberDisplay
 import com.wasl.secure.domain.model.Conversation
 import com.wasl.secure.domain.model.HandshakeMode
 import com.wasl.secure.domain.model.HandshakeStatus
@@ -87,6 +89,127 @@ import com.wasl.secure.presentation.handshake.HandshakeRejectionConfirmationDial
 import kotlinx.coroutines.delay
 import java.util.Locale
 
+data class FailedDraft(
+    val requestId: Long,
+    val text: String
+)
+
+data class SendDispatch(
+    val requestId: Long,
+    val text: String
+)
+
+/**
+ * Pure deterministic state machine managing input draft preservation across asynchronous SMS send attempts.
+ * Identifies failed drafts by [requestId], prevents duplicate sends while in-flight, clears input only on
+ * matching success when unmodified, and preserves all independent failed drafts without similarity heuristics.
+ */
+data class MessageInputDraftState(
+    val inputText: String = "",
+    val nextRequestId: Long = 1L,
+    val inFlightSendId: Long? = null,
+    val inFlightSendText: String? = null,
+    val activeFailedDraft: FailedDraft? = null,
+    val failedDrafts: List<FailedDraft> = emptyList()
+) {
+    val isSending: Boolean get() = inFlightSendId != null
+
+    private fun appendFailedDraft(drafts: List<FailedDraft>, draft: FailedDraft): List<FailedDraft> =
+        if (draft.text.isBlank() || drafts.any { it.requestId == draft.requestId }) {
+            drafts
+        } else {
+            drafts + draft
+        }
+
+    fun onInputChanged(newText: String): MessageInputDraftState {
+        val currentFailed = activeFailedDraft
+        return if (currentFailed != null) {
+            if (newText.isBlank()) {
+                copy(
+                    inputText = newText,
+                    activeFailedDraft = null,
+                    failedDrafts = appendFailedDraft(failedDrafts, currentFailed)
+                )
+            } else {
+                copy(
+                    inputText = newText,
+                    activeFailedDraft = currentFailed.copy(text = newText)
+                )
+            }
+        } else {
+            copy(inputText = newText)
+        }
+    }
+
+    fun startNewDraft(newText: String = ""): MessageInputDraftState {
+        val currentFailed = activeFailedDraft
+        val updatedDrafts = if (currentFailed != null) {
+            appendFailedDraft(failedDrafts, currentFailed)
+        } else {
+            failedDrafts
+        }
+        return copy(
+            inputText = newText,
+            activeFailedDraft = null,
+            failedDrafts = updatedDrafts
+        )
+    }
+
+    fun beginSend(): Pair<MessageInputDraftState, SendDispatch?> {
+        if (inFlightSendId != null || inputText.isBlank()) {
+            return this to null
+        }
+        val requestId = nextRequestId
+        val textToSend = inputText
+        return copy(
+            nextRequestId = requestId + 1L,
+            inFlightSendId = requestId,
+            inFlightSendText = textToSend,
+            activeFailedDraft = null
+        ) to SendDispatch(requestId = requestId, text = textToSend)
+    }
+
+    fun onSendResult(requestId: Long, sentText: String, isSuccess: Boolean): MessageInputDraftState {
+        if (inFlightSendId != requestId || inFlightSendText != sentText) {
+            return this
+        }
+        val nextBase = copy(
+            inFlightSendId = null,
+            inFlightSendText = null
+        )
+        return if (isSuccess) {
+            if (nextBase.inputText == sentText) {
+                nextBase.copy(inputText = "")
+            } else {
+                nextBase
+            }
+        } else {
+            val failedDraft = FailedDraft(requestId = requestId, text = sentText)
+            when {
+                nextBase.inputText == sentText ->
+                    nextBase.copy(activeFailedDraft = failedDraft)
+                nextBase.inputText.isEmpty() ->
+                    nextBase.copy(inputText = sentText, activeFailedDraft = failedDraft)
+                else ->
+                    nextBase.copy(failedDrafts = appendFailedDraft(nextBase.failedDrafts, failedDraft))
+            }
+        }
+    }
+
+    fun restoreFailedDrafts(): MessageInputDraftState {
+        if (failedDrafts.isEmpty()) return this
+        val parts = failedDrafts.map { it.text } + listOfNotNull(inputText.takeIf { it.isNotBlank() })
+        return copy(
+            inputText = parts.joinToString("\n"),
+            activeFailedDraft = null,
+            failedDrafts = emptyList()
+        )
+    }
+
+    fun dismissFailedDrafts(): MessageInputDraftState =
+        copy(failedDrafts = emptyList())
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConversationScreen(
@@ -98,9 +221,10 @@ fun ConversationScreen(
     isIncomingPendingHandshake: Boolean = false,
     isIncomingAcceptedHandshake: Boolean = false,
     hasManualAckPayload: Boolean = false,
+    manualAckPayload: String? = null,
     onBackClick: () -> Unit,
     onOpenDetails: () -> Unit = {},
-    onSendMessage: (String, Int?) -> Unit,
+    onSendMessage: (String, Int?, (Boolean) -> Unit) -> Unit,
     onSelectSim: (Int) -> Unit,
     onDeleteMessage: (String) -> Unit,
     onInitiateHandshake: () -> Unit,
@@ -117,7 +241,7 @@ fun ConversationScreen(
 ) {
     val context = LocalContext.current
     val customColors = LocalWaslColors.current
-    var inputText by remember { mutableStateOf("") }
+    var draftState by remember(conversation.id) { mutableStateOf(MessageInputDraftState()) }
     var showSimDialog by remember { mutableStateOf(false) }
     var showRejectConfirmDialog by remember { mutableStateOf(false) }
     var selectedMessageForAction by remember { mutableStateOf<Message?>(null) }
@@ -138,10 +262,22 @@ fun ConversationScreen(
     }
 
     val listState = rememberLazyListState()
+    val headerItemCount = 1
 
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.size - 1)
+            val lastMessageIndex = headerItemCount + messages.size - 1
+            listState.animateScrollToItem(lastMessageIndex)
+        }
+    }
+
+    val dispatchSend: () -> Unit = {
+        val (nextState, dispatch) = draftState.beginSend()
+        if (dispatch != null) {
+            draftState = nextState
+            onSendMessage(dispatch.text, currentSubId) { isSuccess ->
+                draftState = draftState.onSendResult(dispatch.requestId, dispatch.text, isSuccess)
+            }
         }
     }
 
@@ -169,7 +305,7 @@ fun ConversationScreen(
                                 text = conversation.contactName.firstOrNull()?.toString() ?: "و",
                                 fontFamily = ThmanyahBlack,
                                 fontSize = 16.sp,
-                                color = customColors.sentBubble
+                                color = customColors.securityBadgeText
                             )
                         }
 
@@ -179,8 +315,18 @@ fun ConversationScreen(
                         Column {
                             Text(
                                 text = conversation.contactName,
-                                fontFamily = ThmanyahBlack,
-                                fontSize = 15.sp,
+                                style = if (isPhoneNumberDisplay(conversation.contactName)) {
+                                    androidx.compose.ui.text.TextStyle(
+                                        fontFamily = ThmanyahBlack,
+                                        fontSize = 15.sp,
+                                        textDirection = TextDirection.Ltr
+                                    )
+                                } else {
+                                    androidx.compose.ui.text.TextStyle(
+                                        fontFamily = ThmanyahBlack,
+                                        fontSize = 15.sp
+                                    )
+                                },
                                 color = customColors.textPrimary
                             )
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -218,7 +364,7 @@ fun ConversationScreen(
                 navigationIcon = {
                     IconButton(onClick = onBackClick) {
                         Icon(
-                            imageVector = Icons.Default.ArrowBack,
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "Back",
                             tint = customColors.textPrimary
                         )
@@ -296,52 +442,77 @@ fun ConversationScreen(
                                     color = WaslAmberPending,
                                     modifier = Modifier.weight(1f)
                                 )
-                                if (isManual) {
+                                if (isManual || true) {
                                     TextButton(onClick = onOpenManualHandshake) {
-                                        Text("يدوي", color = customColors.sentBubble)
+                                        Text("يدوي", color = customColors.securityBadgeText, fontFamily = ThmanyahBlack)
                                     }
-                                } else if (conversation.pendingRekeySendStatus == "FAILED") {
-                                    TextButton(onClick = onRetryPendingHandshake) {
-                                        Text("إعادة المحاولة", color = MaterialTheme.colorScheme.error)
-                                    }
-                                }
-                            }
-                        }
-                    } else if (isManual && hasManualAckPayload && messages.isEmpty()) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(MaterialTheme.colorScheme.surfaceVariant)
-                                .padding(horizontal = 16.dp, vertical = 6.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "📋 تتوفر حزمة إقرار الجاهزية للمشاركة اليدوية",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = customColors.textSecondary,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                TextButton(onClick = onOpenManualHandshake) {
-                                    Text("نسخ الإقرار", color = customColors.sentBubble, fontFamily = ThmanyahBlack)
                                 }
                             }
                         }
                     }
 
+                    if (draftState.activeFailedDraft != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(WaslAmberPending.copy(alpha = 0.12f))
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "لم يُرسل النص الحالي — يمكنك تعديله أو بدء رسالة جديدة",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = WaslAmberPending,
+                                maxLines = 1,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = { draftState = draftState.startNewDraft() }) {
+                                Text("رسالة جديدة", color = customColors.securityBadgeText, fontFamily = ThmanyahBlack)
+                            }
+                        }
+                    }
+
+                    if (draftState.failedDrafts.isNotEmpty()) {
+                        val preview = draftState.failedDrafts.last().text
+                        val countLabel = if (draftState.failedDrafts.size > 1) {
+                            "مسودات فاشلة (${draftState.failedDrafts.size}): $preview"
+                        } else {
+                            "فشل إرسال مسودة سابقة: $preview"
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(WaslRoseReject.copy(alpha = 0.14f))
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = countLabel,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = WaslRoseReject,
+                                maxLines = 1,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = { draftState = draftState.restoreFailedDrafts() }) {
+                                Text("استعادة", color = customColors.securityBadgeText, fontFamily = ThmanyahBlack)
+                            }
+                            TextButton(onClick = { draftState = draftState.dismissFailedDrafts() }) {
+                                Text("تجاهل", color = customColors.textSecondary)
+                            }
+                        }
+                    }
+
                     MessageInputBar(
-                        text = inputText,
-                        onTextChanged = { inputText = it },
+                        text = draftState.inputText,
+                        onTextChanged = { draftState = draftState.onInputChanged(it) },
                         onSendClick = {
-                            val estimatedParts = MessageChunkManager.estimateEncryptedSmsParts(inputText)
+                            if (draftState.isSending) return@MessageInputBar
+                            val estimatedParts = MessageChunkManager.estimateEncryptedSmsParts(draftState.inputText)
 
                             if (warnHighSmsParts && estimatedParts > 10) {
                                 showHighCostSmsWarning = true
                             } else {
-                                onSendMessage(inputText, currentSubId)
-                                inputText = ""
+                                dispatchSend()
                             }
                         },
                         onSendLongClick = {
@@ -402,71 +573,6 @@ fun ConversationScreen(
                                         color = customColors.textSecondary
                                     )
                                     Spacer(modifier = Modifier.height(8.dp))
-                                    if (conversation.handshakeMode == HandshakeMode.MANUAL) {
-                                        Button(
-                                            onClick = onOpenManualHandshake,
-                                            colors = ButtonDefaults.buttonColors(containerColor = customColors.sentBubble),
-                                            shape = RoundedCornerShape(10.dp)
-                                        ) {
-                                            Text("فتح المصافحة اليدوية")
-                                        }
-                                    } else {
-                                        OutlinedButton(
-                                            onClick = onAcceptHandshake,
-                                            shape = RoundedCornerShape(10.dp)
-                                        ) {
-                                            Text("إعادة إرسال الرد", color = customColors.textPrimary)
-                                        }
-                                    }
-                                }
-                            } else if (conversation.currentRequestId == null) {
-                                HandshakeStartModeChooser(
-                                    conversationId = conversation.id,
-                                    onSelectModeAndInitiate = { mode ->
-                                        onSelectHandshakeMode(mode)
-                                        onInitiateHandshake()
-                                    },
-                                    onOpenManualPaste = {
-                                        onSelectHandshakeMode(HandshakeMode.MANUAL)
-                                        onOpenManualPaste()
-                                    }
-                                )
-                            } else {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Text(
-                                        text = "⏳ تم إرسال طلب المصافحة، بانتظار موافقة الطرف الآخر...",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = customColors.textSecondary
-                                    )
-                                    Spacer(modifier = Modifier.height(8.dp))
-                                    if (conversation.handshakeMode == HandshakeMode.MANUAL) {
-                                        Button(
-                                            onClick = onOpenManualHandshake,
-                                            colors = ButtonDefaults.buttonColors(containerColor = customColors.sentBubble),
-                                            shape = RoundedCornerShape(10.dp)
-                                        ) {
-                                            Text("فتح المصافحة اليدوية")
-                                        }
-                                    } else {
-                                        OutlinedButton(
-                                            onClick = onRetryPendingHandshake,
-                                            shape = RoundedCornerShape(10.dp)
-                                        ) {
-                                            Text("إعادة إرسال الطلب", color = customColors.textPrimary)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        HandshakeStatus.PENDING_CONFIRM_SEND -> {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(
-                                    text = "⏳ جاري إرسال تأكيد المصافحة (CONFIRM)...",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = customColors.textSecondary
-                                )
-                                Spacer(modifier = Modifier.height(8.dp))
-                                if (conversation.handshakeMode == HandshakeMode.MANUAL) {
                                     Button(
                                         onClick = onOpenManualHandshake,
                                         colors = ButtonDefaults.buttonColors(containerColor = customColors.sentBubble),
@@ -474,40 +580,60 @@ fun ConversationScreen(
                                     ) {
                                         Text("فتح المصافحة اليدوية")
                                     }
-                                } else {
+                                }
+                            } else if (conversation.currentRequestId == null) {
+                                ManualHandshakeWideStartButton(
+                                    onClick = onOpenManualHandshake
+                                )
+                            } else {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(
+                                        text = "⏳ تم توليد طلب المصافحة، بانتظار إكمال الخطوات اليدوية...",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = customColors.textSecondary
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
                                     Button(
-                                        onClick = onResendConfirm,
+                                        onClick = onOpenManualHandshake,
                                         colors = ButtonDefaults.buttonColors(containerColor = customColors.sentBubble),
                                         shape = RoundedCornerShape(10.dp)
                                     ) {
-                                        Text("إعادة إرسال التأكيد")
+                                        Text("فتح المصافحة اليدوية")
                                     }
+                                }
+                            }
+                        }
+                        HandshakeStatus.PENDING_CONFIRM_SEND -> {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    text = "⏳ بانتظار مشاركة تأكيد المصافحة (CONFIRM) يدوياً...",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = customColors.textSecondary
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Button(
+                                    onClick = onOpenManualHandshake,
+                                    colors = ButtonDefaults.buttonColors(containerColor = customColors.sentBubble),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text("فتح المصافحة اليدوية")
                                 }
                             }
                         }
                         HandshakeStatus.AWAITING_ACK -> {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text(
-                                    text = "⏳ تم إرسال التأكيد، بانتظار إقرار الجاهزية (ACK) من الطرف الآخر...",
+                                    text = "⏳ بانتظار لصق إقرار الجاهزية (ACK) من الطرف الآخر...",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = customColors.textSecondary
                                 )
                                 Spacer(modifier = Modifier.height(8.dp))
-                                if (conversation.handshakeMode == HandshakeMode.MANUAL) {
-                                    Button(
-                                        onClick = onOpenManualHandshake,
-                                        colors = ButtonDefaults.buttonColors(containerColor = customColors.sentBubble),
-                                        shape = RoundedCornerShape(10.dp)
-                                    ) {
-                                        Text("نسخ/لصق حزمة ACK")
-                                    }
-                                } else if (conversation.pendingHandshakeSendStatus == "FAILED") {
-                                    OutlinedButton(
-                                        onClick = onRetryPendingHandshake,
-                                        shape = RoundedCornerShape(10.dp)
-                                    ) {
-                                        Text("إعادة إرسال التأكيد", color = customColors.textPrimary)
-                                    }
+                                Button(
+                                    onClick = onOpenManualHandshake,
+                                    colors = ButtonDefaults.buttonColors(containerColor = customColors.sentBubble),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text("فتح المصافحة اليدوية")
                                 }
                             }
                         }
@@ -555,16 +681,8 @@ fun ConversationScreen(
                             }
                         }
                         else -> {
-                            HandshakeStartModeChooser(
-                                conversationId = conversation.id,
-                                onSelectModeAndInitiate = { mode ->
-                                    onSelectHandshakeMode(mode)
-                                    onInitiateHandshake()
-                                },
-                                onOpenManualPaste = {
-                                    onSelectHandshakeMode(HandshakeMode.MANUAL)
-                                    onOpenManualPaste()
-                                }
+                            ManualHandshakeWideStartButton(
+                                onClick = onOpenManualHandshake
                             )
                         }
                     }
@@ -578,6 +696,50 @@ fun ConversationScreen(
                 .fillMaxSize()
                 .padding(paddingValues)
         ) {
+            if (conversation.handshakeStatus == HandshakeStatus.READY &&
+                conversation.handshakeMode == HandshakeMode.MANUAL &&
+                hasManualAckPayload &&
+                messages.isEmpty()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(customColors.securityBadgeBackground)
+                        .border(1.5.dp, customColors.securityBadgeText, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "🔑 الرمز الأخير للطرف الآخر:",
+                        fontFamily = ThmanyahBlack,
+                        fontSize = 12.sp,
+                        color = customColors.textPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = {
+                            if (!manualAckPayload.isNullOrBlank()) {
+                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                clipboard.setPrimaryClip(ClipData.newPlainText("WASL Final Ack", manualAckPayload))
+                                Toast.makeText(context, "تم نسخ الرمز الأخير", Toast.LENGTH_SHORT).show()
+                            } else {
+                                onOpenManualHandshake()
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = androidx.compose.ui.graphics.Color(0xFF0284C7),
+                            contentColor = androidx.compose.ui.graphics.Color.White
+                        ),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("نسخ الرمز الأخير", fontFamily = ThmanyahBlack, fontSize = 11.sp)
+                    }
+                }
+            }
+
             LazyColumn(
                 state = listState,
                 modifier = Modifier
@@ -659,9 +821,8 @@ fun ConversationScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        onSendMessage(inputText, currentSubId)
-                        inputText = ""
                         showHighCostSmsWarning = false
+                        dispatchSend()
                     }
                 ) {
                     Text(
@@ -787,97 +948,36 @@ fun ConversationScreen(
 }
 
 @Composable
-private fun HandshakeStartModeChooser(
-    conversationId: String,
-    onSelectModeAndInitiate: (HandshakeMode) -> Unit,
-    onOpenManualPaste: () -> Unit
+private fun ManualHandshakeWideStartButton(
+    onClick: () -> Unit
 ) {
     val customColors = LocalWaslColors.current
-    var selectedMode by remember(conversationId) { mutableStateOf<HandshakeMode?>(null) }
-
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+    Button(
+        onClick = onClick,
+        colors = ButtonDefaults.buttonColors(
+            containerColor = customColors.sentBubble,
+            contentColor = androidx.compose.ui.graphics.Color.White
+        ),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(50.dp)
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
         ) {
-            listOf(
-                HandshakeMode.AUTO_SMS to "📩 تلقائي (SMS)",
-                HandshakeMode.MANUAL to "🔐 يدوي (نسخ/لصق)"
-            ).forEach { (mode, label) ->
-                val isSelected = selectedMode == mode
-                val containerColor = if (isSelected) WaslTealPrimary else WaslTealPrimary.copy(alpha = 0.15f)
-                val borderColor = if (isSelected) androidx.compose.ui.graphics.Color(0xFF14B8A6) else WaslTealPrimary.copy(alpha = 0.45f)
-                val textColor = if (isSelected) androidx.compose.ui.graphics.Color.White else customColors.textPrimary
-
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(containerColor)
-                        .border(1.5.dp, borderColor, RoundedCornerShape(12.dp))
-                        .clickable { selectedMode = mode }
-                        .padding(vertical = 11.dp, horizontal = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = label,
-                        fontFamily = ThmanyahBlack,
-                        fontSize = 12.sp,
-                        color = textColor
-                    )
-                }
-            }
-        }
-
-        AnimatedVisibility(
-            visible = selectedMode == HandshakeMode.AUTO_SMS,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut()
-        ) {
-            Button(
-                onClick = { onSelectModeAndInitiate(HandshakeMode.AUTO_SMS) },
-                colors = ButtonDefaults.buttonColors(containerColor = customColors.sentBubble),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("إرسال طلب مصافحة مشفرة (SMS)", fontFamily = ThmanyahBlack)
-            }
-        }
-
-        AnimatedVisibility(
-            visible = selectedMode == HandshakeMode.MANUAL,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut()
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Button(
-                    onClick = { onSelectModeAndInitiate(HandshakeMode.MANUAL) },
-                    colors = ButtonDefaults.buttonColors(containerColor = customColors.sentBubble),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("⚡ توليد", fontFamily = ThmanyahBlack)
-                }
-                OutlinedButton(
-                    onClick = onOpenManualPaste,
-                    border = BorderStroke(1.5.dp, WaslAmberPending),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = WaslAmberPending.copy(alpha = 0.12f)
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("📋 لصق", fontFamily = ThmanyahBlack, color = WaslAmberPending)
-                }
-            }
+            Icon(
+                imageVector = Icons.Default.Lock,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "بدء المصافحة اليدوية",
+                fontFamily = ThmanyahBlack,
+                fontSize = 14.sp
+            )
         }
     }
 }

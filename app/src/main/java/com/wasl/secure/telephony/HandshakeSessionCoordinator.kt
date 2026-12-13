@@ -87,7 +87,7 @@ class HandshakeSessionCoordinator(
                 }
             }
 
-            val isManual = conv.handshakeMode == HandshakeMode.MANUAL.name
+            val isManual = true
             val effectiveSubId = subscriptionId ?: simCardManager.resolveEffectiveSimForConversation(conversationId)
 
             var lastError: Exception? = null
@@ -191,7 +191,7 @@ class HandshakeSessionCoordinator(
             val peerIdBytes = Base64.decode(peerIdB64, Base64.NO_WRAP)
             val peerEphBytes = Base64.decode(peerEphB64, Base64.NO_WRAP)
             val isRekey = req.isRekey || (conv.handshakeStatus == "READY" && conv.pendingIncomingRekeyRequestId == requestId)
-            val isManual = conv.handshakeMode == HandshakeMode.MANUAL.name
+            val isManual = true
             val effectiveSubId = subscriptionId ?: simCardManager.resolveEffectiveSimForConversation(conversationId)
 
             val respResult = handshakeManager.acceptInitRequest(
@@ -280,7 +280,7 @@ class HandshakeSessionCoordinator(
 
             val now = System.currentTimeMillis()
             val (rejectPacket, rejectPayload) = handshakeManager.createRejectPacket(requestId, fixedTimestamp = now)
-            val isManual = conv.handshakeMode == HandshakeMode.MANUAL.name
+            val isManual = true
             val effectiveSubId = subscriptionId ?: simCardManager.resolveEffectiveSimForConversation(conversationId)
             val sendAttemptId = if (isManual) null else WaslSmsSender.generate16HexId()
             val sendStatus = if (isManual) "MANUAL_PENDING" else "SENDING"
@@ -490,7 +490,7 @@ class HandshakeSessionCoordinator(
                         winningInit = ourWinInit,
                         fixedTimestamp = now
                     )
-                    val isManual = conv.handshakeMode == HandshakeMode.MANUAL.name
+                    val isManual = true
                     val subId = simCardManager.resolveEffectiveSimForConversation(conv.id)
                     val sendAttemptId = if (isManual) null else WaslSmsSender.generate16HexId()
                     val totalParts = if (isManual) 0 else countSmsParts(rejPayload, subId)
@@ -593,7 +593,7 @@ class HandshakeSessionCoordinator(
                         winningInit = ourWinInit,
                         fixedTimestamp = now
                     )
-                    val isManual = conv.handshakeMode == HandshakeMode.MANUAL.name
+                    val isManual = true
                     val subId = simCardManager.resolveEffectiveSimForConversation(conv.id)
                     val sendAttemptId = if (isManual) null else WaslSmsSender.generate16HexId()
                     val totalParts = if (isManual) 0 else countSmsParts(rejPayload, subId)
@@ -703,7 +703,7 @@ class HandshakeSessionCoordinator(
         val outKeyB64 = Base64.encodeToString(confirmResult.sessionKeys.outboundKey, Base64.NO_WRAP)
         val inKeyB64 = Base64.encodeToString(confirmResult.sessionKeys.inboundKey, Base64.NO_WRAP)
         val confKeyB64 = Base64.encodeToString(confirmResult.sessionKeys.confirmationKey, Base64.NO_WRAP)
-        val isManual = conv.handshakeMode == HandshakeMode.MANUAL.name
+        val isManual = true
         val nextStatus = if (isManual) "AWAITING_ACK" else "PENDING_CONFIRM_SEND"
         val effectiveSubId = simCardManager.resolveEffectiveSimForConversation(conv.id)
         val sendAttemptId = if (isManual) null else WaslSmsSender.generate16HexId()
@@ -783,30 +783,7 @@ class HandshakeSessionCoordinator(
             val confKey = Base64.decode(confKeyB64, Base64.NO_WRAP)
             if (!handshakeManager.verifyConfirm(packet, confKey)) return
 
-            if (conv.handshakeMode != HandshakeMode.MANUAL.name) {
-                val subId = simCardManager.resolveEffectiveSimForConversation(conv.id)
-                val attemptId = WaslSmsSender.generate16HexId()
-                val totalParts = countSmsParts(ackPayload, subId)
-                val prepared = database.handshakeDao().prepareAckRetryAttemptAtomic(
-                    requestId = storedReq.requestId,
-                    conversationId = conv.id,
-                    newAttemptId = attemptId,
-                    totalParts = totalParts,
-                    sendStatus = "SENDING"
-                )
-                if (prepared) {
-                    smsSender.sendHandshakePacket(
-                        conversationId = conv.id,
-                        requestId = storedReq.requestId,
-                        packetType = "ACK",
-                        sendAttemptId = attemptId,
-                        payload = ackPayload,
-                        targetPhone = conv.phoneNumber,
-                        subscriptionId = subId,
-                        isRekey = storedReq.isRekey
-                    )
-                }
-            }
+            // Handshake is strictly MANUAL; never auto-send ACK via SMS.
             return
         }
 
@@ -837,7 +814,7 @@ class HandshakeSessionCoordinator(
                 confirmMac = packet.confirmationMac
             )
 
-            val isManual = conv.handshakeMode == HandshakeMode.MANUAL.name
+            val isManual = true
             val subId = simCardManager.resolveEffectiveSimForConversation(conv.id)
             val ackAttemptId = if (isManual) null else WaslSmsSender.generate16HexId()
             val ackSendStatus = if (isManual) "MANUAL_PENDING" else "SENDING"
@@ -899,7 +876,7 @@ class HandshakeSessionCoordinator(
                 confirmMac = packet.confirmationMac
             )
 
-            val isManual = conv.handshakeMode == HandshakeMode.MANUAL.name
+            val isManual = true
             val subId = simCardManager.resolveEffectiveSimForConversation(conv.id)
             val ackAttemptId = if (isManual) null else WaslSmsSender.generate16HexId()
             val ackSendStatus = if (isManual) "MANUAL_PENDING" else "SENDING"
@@ -1237,7 +1214,8 @@ class HandshakeSessionCoordinator(
         payload: String,
         isRekey: Boolean
     ) {
-        if (conv.handshakeMode == HandshakeMode.MANUAL.name) return
+        // Handshake is strictly MANUAL; never auto-resend handshake payloads via SMS.
+        return
         val subId = simCardManager.resolveEffectiveSimForConversation(conv.id)
         val attemptId = WaslSmsSender.generate16HexId()
         smsSender.sendHandshakePacket(

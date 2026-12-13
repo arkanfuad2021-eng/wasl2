@@ -27,7 +27,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
@@ -59,6 +59,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -69,6 +70,7 @@ import com.wasl.secure.core.theme.LocalWaslColors
 import com.wasl.secure.core.theme.ThmanyahBlack
 import com.wasl.secure.core.theme.WaslAmberPending
 import com.wasl.secure.core.theme.WaslRoseReject
+import com.wasl.secure.core.theme.isPhoneNumberDisplay
 import com.wasl.secure.domain.model.Conversation
 import com.wasl.secure.domain.model.HandshakeMode
 import com.wasl.secure.domain.model.HandshakeStatus
@@ -139,7 +141,7 @@ fun ConversationDetailsScreen(
                 navigationIcon = {
                     IconButton(onClick = onBackClick) {
                         Icon(
-                            imageVector = Icons.Default.ArrowBack,
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "Back",
                             tint = customColors.textPrimary
                         )
@@ -193,8 +195,18 @@ fun ConversationDetailsScreen(
 
                     Text(
                         text = conversation.contactName,
-                        fontFamily = ThmanyahBlack,
-                        fontSize = 17.sp,
+                        style = if (isPhoneNumberDisplay(conversation.contactName)) {
+                            androidx.compose.ui.text.TextStyle(
+                                fontFamily = ThmanyahBlack,
+                                fontSize = 17.sp,
+                                textDirection = TextDirection.Ltr
+                            )
+                        } else {
+                            androidx.compose.ui.text.TextStyle(
+                                fontFamily = ThmanyahBlack,
+                                fontSize = 17.sp
+                            )
+                        },
                         color = customColors.textPrimary
                     )
 
@@ -380,40 +392,23 @@ fun ConversationDetailsScreen(
 
                     Divider(color = customColors.divider, thickness = 0.75.dp)
 
-                    val isHandshakeBusy = conversation.handshakeStatus in listOf(
-                        HandshakeStatus.WAITING,
-                        HandshakeStatus.PENDING_CONFIRM_SEND,
-                        HandshakeStatus.AWAITING_ACK
-                    ) || conversation.pendingIncomingRekeyRequestId != null || conversation.activeRekeyRequestId != null
-                    val nextMode = if (conversation.handshakeMode == HandshakeMode.AUTO_SMS) {
-                        HandshakeMode.MANUAL
-                    } else {
-                        HandshakeMode.AUTO_SMS
-                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable {
-                                if (isHandshakeBusy) {
-                                    Toast.makeText(context, "لا يمكن تغيير وضع المصافحة أثناء وجود طلب نشط", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    onChangeHandshakeMode(nextMode)
-                                }
-                            }
                             .padding(vertical = 2.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "وضع نقل المصافحة",
+                            text = "وضع المصافحة",
                             style = MaterialTheme.typography.bodySmall,
                             color = customColors.textSecondary
                         )
                         Text(
-                            text = if (conversation.handshakeMode == HandshakeMode.MANUAL) "يدوي (نسخ/لصق) • تغيير" else "تلقائي SMS • تغيير",
+                            text = "يدوي (نسخ/لصق)",
                             fontFamily = ThmanyahBlack,
                             fontSize = 12.sp,
-                            color = customColors.sentBubble
+                            color = customColors.securityBadgeText
                         )
                     }
                 }

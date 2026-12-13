@@ -8,8 +8,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
+ * Thrown when the previously selected SIM is no longer active and a fallback SIM
+ * has been selected for the conversation without sending the current message automatically.
+ */
+class SimUnavailableFallbackException(
+    val fallbackSubId: Int,
+    val fallbackSimLabel: String,
+    message: String
+) : IllegalStateException(message)
+
+/**
  * UseCase for sending a new encrypted message.
- * Enforces SIM resolution hierarchy and dispatches via WaslSmsSender.
+ * Enforces SIM validation, fallback selection without auto-sending, and dispatches via WaslSmsSender.
  */
 class SendMessageUseCase(
     private val smsSender: WaslSmsSender,
@@ -22,11 +32,36 @@ class SendMessageUseCase(
         targetPhone: String,
         requestedSubId: Int? = null
     ): Result<String> = withContext(Dispatchers.IO) {
-        // Respect explicitly chosen SIM if valid; otherwise resolve per conversation/system/active hierarchy
+        val activeSims = simCardManager.getActiveSimCards()
+        if (activeSims.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalStateException("لا توجد شريحة اتصال نشطة لإرسال الرسالة")
+            )
+        }
+
         val effectiveSubId = if (requestedSubId != null && requestedSubId != -1) {
-            requestedSubId
+            if (activeSims.any { it.subscriptionId == requestedSubId }) {
+                requestedSubId
+            } else {
+                val fallbackSubId = simCardManager.resolveEffectiveSimForConversation(conversationId)
+                val fallbackSim = activeSims.find { it.subscriptionId == fallbackSubId } ?: activeSims.first()
+                val fallbackLabel = "${fallbackSim.displayName} (${fallbackSim.carrierName})"
+                return@withContext Result.failure(
+                    SimUnavailableFallbackException(
+                        fallbackSubId = fallbackSim.subscriptionId,
+                        fallbackSimLabel = fallbackLabel,
+                        message = "الشريحة المختارة سابقاً أُزيلت أو لم تعد نشطة. تم تحديد الشريحة البديلة: $fallbackLabel — اضغط إرسال مرة أخرى."
+                    )
+                )
+            }
         } else {
-            simCardManager.resolveEffectiveSimForConversation(conversationId)
+            val resolved = simCardManager.resolveEffectiveSimForConversation(conversationId)
+            if (activeSims.none { it.subscriptionId == resolved }) {
+                return@withContext Result.failure(
+                    IllegalStateException("لا توجد شريحة اتصال نشطة لإرسال الرسالة")
+                )
+            }
+            resolved
         }
 
         smsSender.sendEncryptedMessage(

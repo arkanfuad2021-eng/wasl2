@@ -12,7 +12,9 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.core.view.WindowCompat
 
 @Immutable
@@ -74,9 +76,21 @@ private val LightColorScheme = lightColorScheme(
     outline = LightDivider
 )
 
+/**
+ * Returns true when a display name (such as a fallback contact name) is strictly a phone number,
+ * allowing LTR rendering without affecting normal Arabic or mixed names.
+ */
+fun isPhoneNumberDisplay(text: String): Boolean {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty()) return false
+    val digits = trimmed.count { it.isDigit() }
+    return digits > 0 && trimmed.all { it.isDigit() || it in "+- ()" }
+}
+
 @Composable
 fun WaslTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
+    layoutDirection: LayoutDirection = LayoutDirection.Rtl,
     content: @Composable () -> Unit
 ) {
     val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
@@ -124,7 +138,10 @@ fun WaslTheme(
         }
     }
 
-    CompositionLocalProvider(LocalWaslColors provides customColors) {
+    CompositionLocalProvider(
+        LocalWaslColors provides customColors,
+        LocalLayoutDirection provides layoutDirection
+    ) {
         MaterialTheme(
             colorScheme = colorScheme,
             typography = WaslTypography,

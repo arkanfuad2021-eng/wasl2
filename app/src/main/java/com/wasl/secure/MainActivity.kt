@@ -80,6 +80,7 @@ import com.wasl.secure.domain.model.MessageStatus
 import com.wasl.secure.domain.model.SimInfo
 import com.wasl.secure.domain.usecase.RetrySendMessageUseCase
 import com.wasl.secure.domain.usecase.SendMessageUseCase
+import com.wasl.secure.domain.usecase.SimUnavailableFallbackException
 import com.wasl.secure.presentation.chats.ChatsListScreen
 import com.wasl.secure.presentation.chats.components.NewChatDialog
 import com.wasl.secure.presentation.conversation.ConversationScreen
@@ -158,6 +159,8 @@ fun WaslAppNavigation(
         mutableStateOf(checkAllAppPermissions(context))
     }
 
+    var simRefreshTick by remember { mutableStateOf(0) }
+
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -165,6 +168,7 @@ fun WaslAppNavigation(
                 hasPermissions = checkRequiredPermissions(context)
                 hasPhoneStatePermission = app.simCardManager.hasPhoneStatePermission()
                 allPermissionsGranted = checkAllAppPermissions(context)
+                simRefreshTick++
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -311,14 +315,19 @@ fun WaslAppNavigation(
         return
     }
 
-    // Active SIM cards discovery (refreshes when SMS or READ_PHONE_STATE permissions change)
-    val activeSims = remember(hasPermissions, hasPhoneStatePermission) {
+    // Active SIM cards discovery (refreshes on permissions change or ON_RESUME)
+    val activeSims = remember(hasPermissions, hasPhoneStatePermission, simRefreshTick) {
         app.simCardManager.getActiveSimCards()
     }
 
     // Observe real Room Database conversations
     val conversationEntities by app.database.conversationDao().getAllConversations()
         .collectAsState(initial = emptyList())
+    val latestMessagesList by app.database.messageDao().observeLatestMessagesPerConversation()
+        .collectAsState(initial = emptyList())
+    val latestMessagesByConv = remember(latestMessagesList) {
+        latestMessagesList.associateBy { it.conversationId }
+    }
 
     val sendMessageUseCase = remember(app) {
         SendMessageUseCase(app.smsSender, app.simCardManager, app.database)
@@ -340,8 +349,11 @@ fun WaslAppNavigation(
         }
     }
 
-    val conversations = remember(conversationEntities) {
-        conversationEntities.map { it.toDomainModel() }
+    val conversations = remember(conversationEntities, latestMessagesByConv) {
+        conversationEntities.map { entity ->
+            val latestMsg = latestMessagesByConv[entity.id]
+            entity.toDomainModel(latestMsg)
+        }
     }
 
     var showNewChatDialog by remember { mutableStateOf(false) }
@@ -398,7 +410,8 @@ fun WaslAppNavigation(
                                         peerIdentityKeyBase64 = null,
                                         sessionKeyBase64 = null,
                                         inboundSessionKeyBase64 = null,
-                                        nextOutboundCounter = 1L
+                                        nextOutboundCounter = 1L,
+                                        handshakeMode = HandshakeMode.MANUAL.name
                                     )
                                     app.database.conversationDao().insertOrUpdate(conv)
                                 }
@@ -467,7 +480,7 @@ fun WaslAppNavigation(
                                     sessionKeyBase64 = null,
                                     inboundSessionKeyBase64 = null,
                                     nextOutboundCounter = 1L,
-                                    handshakeMode = mode.name
+                                    handshakeMode = HandshakeMode.MANUAL.name
                                 )
                                 app.database.conversationDao().insertOrUpdate(conv)
                             }
@@ -562,11 +575,13 @@ fun WaslAppNavigation(
                     currentHandshakeReq!!.isIncoming &&
                     currentHandshakeReq!!.status == "ACCEPTED"
 
-                val hasManualAckPayload =
-                    conversation.handshakeStatus == HandshakeStatus.READY && (
-                        (currentHandshakeReq?.let { it.isIncoming && it.status == "READY" && !it.ackPayload.isNullOrBlank() } == true) ||
-                        (previousHandshakeReq?.let { it.isIncoming && it.status == "READY" && !it.ackPayload.isNullOrBlank() } == true)
-                    )
+                val manualAckPayload = if (conversation.handshakeStatus == HandshakeStatus.READY) {
+                    currentHandshakeReq?.takeIf { it.isIncoming && it.status == "READY" && !it.ackPayload.isNullOrBlank() }?.ackPayload
+                        ?: previousHandshakeReq?.takeIf { it.isIncoming && it.status == "READY" && !it.ackPayload.isNullOrBlank() }?.ackPayload
+                } else {
+                    null
+                }
+                val hasManualAckPayload = !manualAckPayload.isNullOrBlank()
 
                 var selectedModeOverride by remember(conversationId) { mutableStateOf<HandshakeMode?>(null) }
 
@@ -579,11 +594,12 @@ fun WaslAppNavigation(
                     isIncomingPendingHandshake = isIncomingPendingHandshake,
                     isIncomingAcceptedHandshake = isIncomingAcceptedHandshake,
                     hasManualAckPayload = hasManualAckPayload,
+                    manualAckPayload = manualAckPayload,
                     onBackClick = { navController.popBackStack() },
                     onOpenDetails = {
                         navController.navigate(Screen.ConversationDetails.createRoute(conversation.id))
                     },
-                    onSendMessage = { text, subId ->
+                    onSendMessage = { text, subId, onResult ->
                         scope.launch(Dispatchers.IO) {
                             val res = sendMessageUseCase(
                                 conversationId = conversation.id,
@@ -591,9 +607,17 @@ fun WaslAppNavigation(
                                 targetPhone = conversation.phoneNumber,
                                 requestedSubId = subId
                             )
-                            if (res.isFailure) {
-                                withContext(Dispatchers.Main) {
-                                    Toast.makeText(context, "فشل الإرسال: ${res.exceptionOrNull()?.message}", Toast.LENGTH_SHORT).show()
+                            withContext(Dispatchers.Main) {
+                                onResult(res.isSuccess)
+                                if (res.isFailure) {
+                                    val ex = res.exceptionOrNull()
+                                    if (ex is SimUnavailableFallbackException) {
+                                        activeSubId = ex.fallbackSubId
+                                        simRefreshTick++
+                                        Toast.makeText(context, ex.message, Toast.LENGTH_LONG).show()
+                                    } else {
+                                        Toast.makeText(context, "فشل الإرسال: ${ex?.message}", Toast.LENGTH_SHORT).show()
+                                    }
                                 }
                             }
                         }
@@ -611,10 +635,7 @@ fun WaslAppNavigation(
                     },
                     onInitiateHandshake = {
                         scope.launch(Dispatchers.IO) {
-                            val effectiveMode = selectedModeOverride ?: conversation.handshakeMode
-                            if (selectedModeOverride != null) {
-                                app.database.conversationDao().updateHandshakeMode(conversation.id, effectiveMode.name)
-                            }
+                            app.database.conversationDao().updateHandshakeMode(conversation.id, HandshakeMode.MANUAL.name)
                             val res = app.handshakeSessionCoordinator.startOutgoingHandshake(
                                 conversationId = conversation.id,
                                 targetPhone = conversation.phoneNumber,
@@ -622,15 +643,11 @@ fun WaslAppNavigation(
                             )
                             withContext(Dispatchers.Main) {
                                 if (res.isSuccess) {
-                                    if (effectiveMode == HandshakeMode.MANUAL) {
-                                        showManualHandshakeSheet = true
-                                    } else {
-                                        Toast.makeText(context, "تم إرسال طلب المصافحة عبر SMS", Toast.LENGTH_SHORT).show()
-                                    }
+                                    showManualHandshakeSheet = true
                                 } else {
                                     Toast.makeText(
                                         context,
-                                        res.exceptionOrNull()?.message ?: "فشل إرسال طلب المصافحة",
+                                        res.exceptionOrNull()?.message ?: "فشل تجهيز طلب المصافحة",
                                         Toast.LENGTH_SHORT
                                     ).show()
                                 }
@@ -646,6 +663,7 @@ fun WaslAppNavigation(
                                 }
                                 return@launch
                             }
+                            app.database.conversationDao().updateHandshakeMode(conversation.id, HandshakeMode.MANUAL.name)
                             val res = app.handshakeSessionCoordinator.acceptIncomingRequest(
                                 conversationId = conversation.id,
                                 requestId = reqId,
@@ -653,11 +671,7 @@ fun WaslAppNavigation(
                             )
                             withContext(Dispatchers.Main) {
                                 if (res.isSuccess) {
-                                    if (conversation.handshakeMode == HandshakeMode.MANUAL) {
-                                        showManualHandshakeSheet = true
-                                    } else {
-                                        Toast.makeText(context, "تم قبول المصافحة وإرسال الرد، بانتظار التأكيد", Toast.LENGTH_SHORT).show()
-                                    }
+                                    showManualHandshakeSheet = true
                                 } else {
                                     Toast.makeText(
                                         context,
@@ -677,6 +691,7 @@ fun WaslAppNavigation(
                                 }
                                 return@launch
                             }
+                            app.database.conversationDao().updateHandshakeMode(conversation.id, HandshakeMode.MANUAL.name)
                             val res = app.handshakeSessionCoordinator.dismissIncomingRequest(
                                 conversationId = conversation.id,
                                 requestId = reqId,
@@ -684,15 +699,11 @@ fun WaslAppNavigation(
                             )
                             withContext(Dispatchers.Main) {
                                 if (res.isSuccess) {
-                                    if (conversation.handshakeMode == HandshakeMode.MANUAL) {
-                                        showManualHandshakeSheet = true
-                                    } else {
-                                        Toast.makeText(context, "تم رفض الطلب وإشعار الطرف الآخر", Toast.LENGTH_SHORT).show()
-                                    }
+                                    showManualHandshakeSheet = true
                                 } else {
                                     Toast.makeText(
                                         context,
-                                        "فشل إرسال الرفض: ${res.exceptionOrNull()?.message}",
+                                        "فشل تجهيز حزمة الرفض: ${res.exceptionOrNull()?.message}",
                                         Toast.LENGTH_SHORT
                                     ).show()
                                 }
@@ -701,106 +712,16 @@ fun WaslAppNavigation(
                     },
                     onResendConfirm = {
                         scope.launch(Dispatchers.IO) {
-                            try {
-                                val latestConv = app.database.conversationDao().getConversationById(conversation.id)
-                                    ?: return@launch
-                                if (latestConv.identityState == "KEY_CHANGED_ALERT" ||
-                                    latestConv.handshakeStatus == "KEY_CHANGED_ALERT"
-                                ) {
-                                    return@launch
-                                }
-
-                                val effectiveSubId = activeSubId ?: app.simCardManager.resolveEffectiveSimForConversation(conversation.id)
-                                val smsMgr = if (effectiveSubId != null && effectiveSubId != -1) {
-                                    SmsManager.getSmsManagerForSubscriptionId(effectiveSubId)
-                                } else {
-                                    SmsManager.getDefault()
-                                }
-                                val attemptId = com.wasl.secure.telephony.WaslSmsSender.generate16HexId()
-
-                                val isS2Confirm = latestConv.handshakeStatus == "READY" &&
-                                    latestConv.activeRekeyRequestId != null &&
-                                    latestConv.activeRekeyStatus in listOf("PENDING_CONFIRM_SEND", "AWAITING_ACK") &&
-                                    latestConv.pendingRekeySendType == "CONF" &&
-                                    !latestConv.pendingRekeyPayload.isNullOrBlank()
-
-                                val isS1Confirm = latestConv.handshakeStatus in listOf("PENDING_CONFIRM_SEND", "AWAITING_ACK") &&
-                                    latestConv.currentRequestId != null &&
-                                    latestConv.pendingHandshakeType == "CONF" &&
+                            val latestConv = app.database.conversationDao().getConversationById(conversation.id)
+                                ?: return@launch
+                            val hasSavedConfirm =
+                                !latestConv.pendingRekeyPayload.isNullOrBlank() ||
                                     !latestConv.pendingHandshakePayload.isNullOrBlank()
-
-                                when {
-                                    isS2Confirm -> {
-                                        val reqId = latestConv.activeRekeyRequestId!!
-                                        val payload = latestConv.pendingRekeyPayload!!
-                                        val totalParts = smsMgr.divideMessage(payload).size.coerceAtLeast(1)
-                                        val prepared = app.database.conversationDao().prepareRekeyRetryAttempt(
-                                            id = conversation.id,
-                                            expectedRekeyRequestId = reqId,
-                                            expectedType = "CONF",
-                                            newAttemptId = attemptId,
-                                            totalParts = totalParts
-                                        )
-                                        if (prepared == 1) {
-                                            app.smsSender.sendHandshakePacket(
-                                                conversationId = conversation.id,
-                                                requestId = reqId,
-                                                packetType = "CONF",
-                                                sendAttemptId = attemptId,
-                                                payload = payload,
-                                                targetPhone = conversation.phoneNumber,
-                                                subscriptionId = effectiveSubId,
-                                                isRekey = true
-                                            )
-                                            withContext(Dispatchers.Main) {
-                                                Toast.makeText(context, "جاري إعادة إرسال التأكيد (S2)...", Toast.LENGTH_SHORT).show()
-                                            }
-                                        } else {
-                                            withContext(Dispatchers.Main) {
-                                                Toast.makeText(context, "تعذر تجهيز إعادة إرسال التأكيد حالياً", Toast.LENGTH_SHORT).show()
-                                            }
-                                        }
-                                    }
-                                    isS1Confirm -> {
-                                        val reqId = latestConv.currentRequestId!!
-                                        val payload = latestConv.pendingHandshakePayload!!
-                                        val totalParts = smsMgr.divideMessage(payload).size.coerceAtLeast(1)
-                                        val prepared = app.database.conversationDao().prepareHandshakeRetryAttempt(
-                                            id = conversation.id,
-                                            expectedRequestId = reqId,
-                                            expectedType = "CONF",
-                                            newAttemptId = attemptId,
-                                            totalParts = totalParts
-                                        )
-                                        if (prepared == 1) {
-                                            app.smsSender.sendHandshakePacket(
-                                                conversationId = conversation.id,
-                                                requestId = reqId,
-                                                packetType = "CONF",
-                                                sendAttemptId = attemptId,
-                                                payload = payload,
-                                                targetPhone = conversation.phoneNumber,
-                                                subscriptionId = effectiveSubId,
-                                                isRekey = false
-                                            )
-                                            withContext(Dispatchers.Main) {
-                                                Toast.makeText(context, "جاري إعادة إرسال التأكيد...", Toast.LENGTH_SHORT).show()
-                                            }
-                                        } else {
-                                            withContext(Dispatchers.Main) {
-                                                Toast.makeText(context, "تعذر تجهيز إعادة إرسال التأكيد حالياً", Toast.LENGTH_SHORT).show()
-                                            }
-                                        }
-                                    }
-                                    else -> {
-                                        withContext(Dispatchers.Main) {
-                                            Toast.makeText(context, "لا توجد بيانات تأكيد صالحة لإعادة الإرسال", Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
-                                }
-                            } catch (e: Exception) {
-                                withContext(Dispatchers.Main) {
-                                    Toast.makeText(context, "فشل إعادة الإرسال: ${e.message}", Toast.LENGTH_SHORT).show()
+                            withContext(Dispatchers.Main) {
+                                if (hasSavedConfirm) {
+                                    showManualHandshakeSheet = true
+                                } else {
+                                    Toast.makeText(context, "لا توجد حزمة تأكيد محفوظة للعرض", Toast.LENGTH_SHORT).show()
                                 }
                             }
                         }
@@ -826,6 +747,7 @@ fun WaslAppNavigation(
                     onAcceptRekey = {
                         scope.launch(Dispatchers.IO) {
                             val rekeyReqId = convEntity.pendingIncomingRekeyRequestId ?: return@launch
+                            app.database.conversationDao().updateHandshakeMode(conversation.id, HandshakeMode.MANUAL.name)
                             val res = app.handshakeSessionCoordinator.acceptIncomingRequest(
                                 conversationId = conversation.id,
                                 requestId = rekeyReqId,
@@ -833,11 +755,7 @@ fun WaslAppNavigation(
                             )
                             withContext(Dispatchers.Main) {
                                 if (res.isSuccess) {
-                                    if (conversation.handshakeMode == HandshakeMode.MANUAL) {
-                                        showManualHandshakeSheet = true
-                                    } else {
-                                        Toast.makeText(context, "تم قبول تحديث المفاتيح (S2) وإرسال الرد", Toast.LENGTH_SHORT).show()
-                                    }
+                                    showManualHandshakeSheet = true
                                 } else {
                                     Toast.makeText(context, res.exceptionOrNull()?.message ?: "فشل قبول التحديث", Toast.LENGTH_SHORT).show()
                                 }
@@ -879,107 +797,16 @@ fun WaslAppNavigation(
                     },
                     onRetryPendingHandshake = {
                         scope.launch(Dispatchers.IO) {
-                            try {
-                                val latestConv = app.database.conversationDao().getConversationById(conversation.id)
-                                    ?: return@launch
-                                if (latestConv.identityState == "KEY_CHANGED_ALERT" ||
-                                    latestConv.handshakeStatus == "KEY_CHANGED_ALERT"
-                                ) {
-                                    return@launch
-                                }
-
-                                val effectiveSubId = activeSubId ?: app.simCardManager.resolveEffectiveSimForConversation(conversation.id)
-                                val smsMgr = if (effectiveSubId != null && effectiveSubId != -1) {
-                                    SmsManager.getSmsManagerForSubscriptionId(effectiveSubId)
-                                } else {
-                                    SmsManager.getDefault()
-                                }
-                                val attemptId = com.wasl.secure.telephony.WaslSmsSender.generate16HexId()
-
-                                val canRetryS2 = latestConv.handshakeStatus == "READY" &&
-                                    latestConv.activeRekeyRequestId != null &&
-                                    !latestConv.pendingRekeySendType.isNullOrBlank() &&
-                                    !latestConv.pendingRekeyPayload.isNullOrBlank()
-
-                                val canRetryS1 = latestConv.handshakeStatus != "READY" &&
-                                    latestConv.currentRequestId != null &&
-                                    !latestConv.pendingHandshakeType.isNullOrBlank() &&
+                            val latestConv = app.database.conversationDao().getConversationById(conversation.id)
+                                ?: return@launch
+                            val hasSavedPacket =
+                                !latestConv.pendingRekeyPayload.isNullOrBlank() ||
                                     !latestConv.pendingHandshakePayload.isNullOrBlank()
-
-                                when {
-                                    canRetryS2 -> {
-                                        val reqId = latestConv.activeRekeyRequestId!!
-                                        val type = latestConv.pendingRekeySendType!!
-                                        val payload = latestConv.pendingRekeyPayload!!
-                                        val totalParts = smsMgr.divideMessage(payload).size.coerceAtLeast(1)
-                                        val prepared = app.database.conversationDao().prepareRekeyRetryAttempt(
-                                            id = conversation.id,
-                                            expectedRekeyRequestId = reqId,
-                                            expectedType = type,
-                                            newAttemptId = attemptId,
-                                            totalParts = totalParts
-                                        )
-                                        if (prepared == 1) {
-                                            app.smsSender.sendHandshakePacket(
-                                                conversationId = conversation.id,
-                                                requestId = reqId,
-                                                packetType = type,
-                                                sendAttemptId = attemptId,
-                                                payload = payload,
-                                                targetPhone = conversation.phoneNumber,
-                                                subscriptionId = effectiveSubId,
-                                                isRekey = true
-                                            )
-                                            withContext(Dispatchers.Main) {
-                                                Toast.makeText(context, "جاري إعادة إرسال حزمة S2 ($type)...", Toast.LENGTH_SHORT).show()
-                                            }
-                                        } else {
-                                            withContext(Dispatchers.Main) {
-                                                Toast.makeText(context, "تعذر تجهيز إعادة إرسال حزمة S2 حالياً", Toast.LENGTH_SHORT).show()
-                                            }
-                                        }
-                                    }
-                                    canRetryS1 -> {
-                                        val reqId = latestConv.currentRequestId!!
-                                        val type = latestConv.pendingHandshakeType!!
-                                        val payload = latestConv.pendingHandshakePayload!!
-                                        val totalParts = smsMgr.divideMessage(payload).size.coerceAtLeast(1)
-                                        val prepared = app.database.conversationDao().prepareHandshakeRetryAttempt(
-                                            id = conversation.id,
-                                            expectedRequestId = reqId,
-                                            expectedType = type,
-                                            newAttemptId = attemptId,
-                                            totalParts = totalParts
-                                        )
-                                        if (prepared == 1) {
-                                            app.smsSender.sendHandshakePacket(
-                                                conversationId = conversation.id,
-                                                requestId = reqId,
-                                                packetType = type,
-                                                sendAttemptId = attemptId,
-                                                payload = payload,
-                                                targetPhone = conversation.phoneNumber,
-                                                subscriptionId = effectiveSubId,
-                                                isRekey = false
-                                            )
-                                            withContext(Dispatchers.Main) {
-                                                Toast.makeText(context, "جاري إعادة إرسال حزمة المصافحة ($type)...", Toast.LENGTH_SHORT).show()
-                                            }
-                                        } else {
-                                            withContext(Dispatchers.Main) {
-                                                Toast.makeText(context, "تعذر تجهيز إعادة الإرسال حالياً", Toast.LENGTH_SHORT).show()
-                                            }
-                                        }
-                                    }
-                                    else -> {
-                                        withContext(Dispatchers.Main) {
-                                            Toast.makeText(context, "لا توجد حزمة مصافحة صالحة لإعادة الإرسال", Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
-                                }
-                            } catch (e: Exception) {
-                                withContext(Dispatchers.Main) {
-                                    Toast.makeText(context, e.message ?: "فشلت إعادة المحاولة", Toast.LENGTH_SHORT).show()
+                            withContext(Dispatchers.Main) {
+                                if (hasSavedPacket) {
+                                    showManualHandshakeSheet = true
+                                } else {
+                                    Toast.makeText(context, "لا توجد حزمة مصافحة محفوظة للعرض", Toast.LENGTH_SHORT).show()
                                 }
                             }
                         }
@@ -1016,6 +843,12 @@ fun WaslAppNavigation(
                             Pair(
                                 "حزمة المصافحة الصادرة (${convEntity.pendingHandshakeType ?: "HANDSHAKE"} - طلب: ${convEntity.currentRequestId}):",
                                 convEntity.pendingHandshakePayload
+                            )
+                        convEntity.handshakeStatus == "REJECTED" &&
+                            !currentHandshakeReq?.rejectPayload.isNullOrBlank() ->
+                            Pair(
+                                "حزمة الرفض الصادرة (REJ - طلب: ${currentHandshakeReq!!.requestId}):",
+                                currentHandshakeReq!!.rejectPayload
                             )
                         currentAckReady ->
                             Pair(
@@ -1106,12 +939,13 @@ fun WaslAppNavigation(
                             completedSteps = 0,
                             activeStep = 1,
                             outgoingStepNumber = null,
-                            outgoingTag = null,
+                            outgoingTag = if (convEntity.handshakeStatus == "REJECTED" && !currentHandshakeReq?.rejectPayload.isNullOrBlank()) "رفض الطلب (REJ)" else null,
                             incomingStepNumber = 1,
                             incomingTag = "طلب البدء",
                             pasteTitle = "الصق «طلب البدء» الوارد:",
                             pasteButtonLabel = "قبول الطلب وتوليد «رد القبول»",
-                            guidance = "الصق حزمة «طلب البدء» القادمة من الهاتف الآخر."
+                            guidance = "اختر «توليد طلب البدء» للبدء كمبادر، أو «لصق طلب البدء» لاستقبال حزمة الطرف الآخر.",
+                            awaitingRoleChoice = convEntity.currentRequestId == null && !isIncomingAcceptedHandshake
                         )
                     }
 
@@ -1122,6 +956,25 @@ fun WaslAppNavigation(
                         secondaryPacketLabel = secondaryLabel,
                         secondaryPayload = secondaryPayload,
                         stageInfo = computedStageInfo,
+                        onGenerateInit = {
+                            scope.launch(Dispatchers.IO) {
+                                app.database.conversationDao().updateHandshakeMode(conversation.id, HandshakeMode.MANUAL.name)
+                                val res = app.handshakeSessionCoordinator.startOutgoingHandshake(
+                                    conversationId = conversation.id,
+                                    targetPhone = conversation.phoneNumber,
+                                    subscriptionId = activeSubId
+                                )
+                                if (res.isFailure) {
+                                    withContext(Dispatchers.Main) {
+                                        Toast.makeText(
+                                            context,
+                                            res.exceptionOrNull()?.message ?: "تعذر توليد طلب البدء",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }
+                            }
+                        },
                         onSubmitIncomingPacket = { pastedText ->
                             val decoded = HandshakePacketCodec.decode(pastedText)
                             if (decoded != null) {
@@ -1272,7 +1125,7 @@ fun WaslAppNavigation(
     }
 }
 
-private fun ConversationEntity.toDomainModel(): Conversation {
+private fun ConversationEntity.toDomainModel(latestMessage: MessageEntity? = null): Conversation {
     return Conversation(
         id = id,
         contactName = contactName,
@@ -1292,7 +1145,7 @@ private fun ConversationEntity.toDomainModel(): Conversation {
         handshakeMode = try {
             HandshakeMode.valueOf(handshakeMode)
         } catch (_: Exception) {
-            HandshakeMode.AUTO_SMS
+            HandshakeMode.MANUAL
         },
         pendingHandshakeType = pendingHandshakeType,
         pendingHandshakeSendAttemptId = pendingHandshakeSendAttemptId,
@@ -1311,7 +1164,13 @@ private fun ConversationEntity.toDomainModel(): Conversation {
         pendingRekeyPayload = pendingRekeyPayload,
         previousRequestId = previousRequestId,
         previousSharedPacketConvId = previousSharedPacketConvId,
-        previousSessionRetiredAt = previousSessionRetiredAt
+        previousSessionRetiredAt = previousSessionRetiredAt,
+        lastMessageStatus = latestMessage?.status?.let {
+            try { MessageStatus.valueOf(it) } catch (_: Exception) { null }
+        },
+        lastMessageDirection = latestMessage?.direction?.let {
+            try { MessageDirection.valueOf(it) } catch (_: Exception) { null }
+        }
     )
 }
 

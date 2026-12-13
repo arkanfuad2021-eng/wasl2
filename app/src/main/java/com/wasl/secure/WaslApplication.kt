@@ -85,7 +85,7 @@ class WaslApplication : Application() {
 
         // 5. Initialize SIM, Telephony SMS, and Handshake Session Coordinator services
         simCardManager = SimCardManager(this, database)
-        smsSender = WaslSmsSender(this, database)
+        smsSender = WaslSmsSender(this, database, simCardManager)
         handshakeSessionCoordinator = HandshakeSessionCoordinator(
             context = this,
             database = database,

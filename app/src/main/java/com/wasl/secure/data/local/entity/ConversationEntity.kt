@@ -41,7 +41,7 @@ data class ConversationEntity(
     val pendingConfirmTotalParts: Int = 0,
     val pendingConfirmSentIndices: String = "",
     val sharedPacketConvId: String? = null,
-    val handshakeMode: String = "AUTO_SMS",
+    val handshakeMode: String = "MANUAL",
     val pendingHandshakeType: String? = null,
     val pendingHandshakeSendAttemptId: String? = null,
     val pendingHandshakeTotalParts: Int = 0,

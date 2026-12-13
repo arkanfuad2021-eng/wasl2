@@ -26,6 +26,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -34,8 +35,11 @@ import com.wasl.secure.core.theme.ThmanyahBlack
 import com.wasl.secure.core.theme.WaslAmberPending
 import com.wasl.secure.core.theme.WaslEmeraldActive
 import com.wasl.secure.core.theme.WaslRoseReject
+import com.wasl.secure.core.theme.isPhoneNumberDisplay
 import com.wasl.secure.domain.model.Conversation
 import com.wasl.secure.domain.model.HandshakeStatus
+import com.wasl.secure.domain.model.MessageDirection
+import com.wasl.secure.domain.model.MessageStatus
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -90,7 +94,7 @@ fun ChatItemRow(
                     text = firstLetter,
                     fontFamily = ThmanyahBlack,
                     fontSize = 18.sp,
-                    color = customColors.sentBubble
+                    color = customColors.securityBadgeText
                 )
             }
 
@@ -141,7 +145,11 @@ fun ChatItemRow(
             ) {
                 Text(
                     text = conversation.contactName,
-                    style = MaterialTheme.typography.titleMedium,
+                    style = if (isPhoneNumberDisplay(conversation.contactName)) {
+                        MaterialTheme.typography.titleMedium.copy(textDirection = TextDirection.Ltr)
+                    } else {
+                        MaterialTheme.typography.titleMedium
+                    },
                     color = customColors.textPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -154,7 +162,7 @@ fun ChatItemRow(
                     val seconds = remainingCooldown % 60
                     Text(
                         text = String.format(Locale.getDefault(), "%02d:%02d", minutes, seconds),
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.labelSmall.copy(textDirection = TextDirection.Ltr),
                         color = WaslRoseReject
                     )
                 } else if (conversation.lastMessageTimestamp > 0) {
@@ -238,13 +246,22 @@ fun ChatItemRow(
                             fontSize = 11.sp
                         )
                     }
-                } else if (conversation.handshakeStatus == HandshakeStatus.READY) {
-                    Text(
-                        text = "✓✓",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = customColors.sentBubble,
-                        modifier = Modifier.padding(start = 6.dp)
-                    )
+                } else if (conversation.lastMessageDirection == MessageDirection.OUTGOING) {
+                    val (statusIcon, statusColor) = when (conversation.lastMessageStatus) {
+                        MessageStatus.DELIVERED -> "✓✓" to customColors.securityBadgeText
+                        MessageStatus.SENT -> "✓" to customColors.textSecondary
+                        MessageStatus.FAILED -> "⚠️ فشل" to WaslRoseReject
+                        MessageStatus.SENDING, MessageStatus.QUEUED -> "⏳" to WaslAmberPending
+                        else -> null to null
+                    }
+                    if (statusIcon != null && statusColor != null) {
+                        Text(
+                            text = statusIcon,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = statusColor,
+                            modifier = Modifier.padding(start = 6.dp)
+                        )
+                    }
                 }
             }
         }

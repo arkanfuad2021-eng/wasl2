@@ -86,16 +86,16 @@ fun NewChatDialog(
                     onClick = onPickFromContacts,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(2.dp, WaslTealPrimary),
+                    border = BorderStroke(2.dp, customColors.securityBadgeText),
                     colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = WaslTealPrimary.copy(alpha = 0.14f)
+                        containerColor = customColors.securityBadgeText.copy(alpha = 0.14f)
                     )
                 ) {
                     Text(
                         text = "📖 اختيار من جهات الاتصال",
                         fontFamily = ThmanyahBlack,
                         fontSize = 13.sp,
-                        color = customColors.sentBubble
+                        color = customColors.securityBadgeText
                     )
                 }
 
@@ -160,7 +160,7 @@ fun NewChatDialog(
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 13.sp,
-                                    color = customColors.sentBubble
+                                    color = customColors.securityBadgeText
                                 )
                             }
                             Box(
@@ -207,7 +207,7 @@ fun NewChatDialog(
                     onClick = {
                         if (isValid) {
                             val effectiveName = if (name.isNotBlank()) name else normalizedPhone
-                            onStartChat(effectiveName, normalizedPhone, HandshakeMode.AUTO_SMS)
+                            onStartChat(effectiveName, normalizedPhone, HandshakeMode.MANUAL)
                             onDismiss()
                         }
                     },

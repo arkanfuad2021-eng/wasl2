@@ -162,7 +162,7 @@ abstract class WaslDatabase : RoomDatabase() {
         val MIGRATION_3_4 = object : Migration(3, 4) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE conversations ADD COLUMN sharedPacketConvId TEXT")
-                db.execSQL("ALTER TABLE conversations ADD COLUMN handshakeMode TEXT NOT NULL DEFAULT 'AUTO_SMS'")
+                db.execSQL("ALTER TABLE conversations ADD COLUMN handshakeMode TEXT NOT NULL DEFAULT 'MANUAL'")
                 db.execSQL("ALTER TABLE conversations ADD COLUMN pendingHandshakeType TEXT")
                 db.execSQL("ALTER TABLE conversations ADD COLUMN pendingHandshakeSendAttemptId TEXT")
                 db.execSQL("ALTER TABLE conversations ADD COLUMN pendingHandshakeTotalParts INTEGER NOT NULL DEFAULT 0")
@@ -263,6 +263,62 @@ abstract class WaslDatabase : RoomDatabase() {
                                 (handshake_requests.peerIdentityKeyBase64 IS NOT NULL AND length(trim(handshake_requests.peerIdentityKeyBase64)) > 0)
                                 OR (c.peerIdentityKeyBase64 IS NOT NULL AND length(trim(c.peerIdentityKeyBase64)) > 0)
                             )
+                      )
+                    """.trimIndent()
+                )
+
+                // Expire active/pending handshake_requests belonging to legacy v3 conversations lacking sharedPacketConvId,
+                // preserving historical READY rows (not equal to currentRequestId), REJECTED/EXPIRED rows, and KEY_CHANGED_ALERT.
+                db.execSQL(
+                    """
+                    UPDATE handshake_requests
+                    SET status = 'EXPIRED',
+                        ephemeralPrivateKeyBase64 = NULL
+                    WHERE COALESCE(status, '') NOT IN ('REJECTED', 'EXPIRED')
+                      AND EXISTS (
+                          SELECT 1
+                          FROM conversations AS c
+                          WHERE c.id = handshake_requests.conversationId
+                            AND COALESCE(c.identityState, '') != 'KEY_CHANGED_ALERT'
+                            AND COALESCE(c.handshakeStatus, '') != 'KEY_CHANGED_ALERT'
+                            AND (c.sharedPacketConvId IS NULL OR length(trim(c.sharedPacketConvId)) = 0)
+                            AND COALESCE(c.handshakeStatus, '') IN (
+                                'READY', 'AWAITING_ACK', 'PENDING_CONFIRM_SEND',
+                                'ESTABLISHING', 'RESPONSE_RECEIVED', 'WAITING'
+                            )
+                            AND (
+                                handshake_requests.requestId = c.currentRequestId
+                                OR COALESCE(handshake_requests.status, '') IN (
+                                    'WAITING', 'ACCEPTED', 'ESTABLISHING',
+                                    'PENDING_CONFIRM_SEND', 'AWAITING_ACK'
+                                )
+                            )
+                      )
+                    """.trimIndent()
+                )
+
+                // Transition legacy v3 conversations lacking sharedPacketConvId to EXPIRED and clear old session keys,
+                // while preserving peerIdentityKeyBase64, identityState, messages, outbound_attempts, and KEY_CHANGED_ALERT.
+                db.execSQL(
+                    """
+                    UPDATE conversations
+                    SET handshakeStatus = 'EXPIRED',
+                        currentRequestId = NULL,
+                        rejectedAt = NULL,
+                        sessionKeyBase64 = NULL,
+                        inboundSessionKeyBase64 = NULL,
+                        pendingConfirmationKeyBase64 = NULL,
+                        pendingConfirmMessageId = NULL,
+                        pendingConfirmTotalParts = 0,
+                        pendingConfirmSentIndices = '',
+                        nextOutboundCounter = 1,
+                        handshakeMode = 'MANUAL'
+                    WHERE COALESCE(identityState, '') != 'KEY_CHANGED_ALERT'
+                      AND COALESCE(handshakeStatus, '') != 'KEY_CHANGED_ALERT'
+                      AND (sharedPacketConvId IS NULL OR length(trim(sharedPacketConvId)) = 0)
+                      AND COALESCE(handshakeStatus, '') IN (
+                          'READY', 'AWAITING_ACK', 'PENDING_CONFIRM_SEND',
+                          'ESTABLISHING', 'RESPONSE_RECEIVED', 'WAITING'
                       )
                     """.trimIndent()
                 )

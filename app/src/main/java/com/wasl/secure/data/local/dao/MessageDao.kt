@@ -15,6 +15,16 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY timestamp ASC")
     fun getMessagesForConversation(conversationId: String): Flow<List<MessageEntity>>
 
+    @Query("""
+        SELECT m.* FROM messages m
+        INNER JOIN (
+            SELECT conversationId, MAX(timestamp) AS maxTs
+            FROM messages
+            GROUP BY conversationId
+        ) latest ON m.conversationId = latest.conversationId AND m.timestamp = latest.maxTs
+    """)
+    fun observeLatestMessagesPerConversation(): Flow<List<MessageEntity>>
+
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId AND id = :id LIMIT 1")
     suspend fun getMessageByConversationAndId(conversationId: String, id: String): MessageEntity?
 

@@ -27,7 +27,12 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class WaslSmsSender(
     private val context: Context,
-    private val database: WaslDatabase
+    private val database: WaslDatabase,
+    private val simCardManager: SimCardManager = SimCardManager(context, database),
+    private val sendSmsPart: (SmsManager, String, String, PendingIntent, PendingIntent?) -> Unit =
+        { smsManager, destination, body, sentIntent, deliveredIntent ->
+            smsManager.sendTextMessage(destination, null, body, sentIntent, deliveredIntent)
+        }
 ) {
     companion object {
         const val ACTION_SMS_SENT = "com.wasl.secure.SMS_SENT_ACTION"
@@ -61,6 +66,34 @@ class WaslSmsSender(
     }
 
     /**
+     * Validates that [subscriptionId] is present, corresponds to a currently active SIM,
+     * and can yield a valid [SmsManager] without ever falling back to SmsManager.getDefault().
+     */
+    private fun resolveValidatedSmsManager(subscriptionId: Int?, isRetry: Boolean = false): SmsManager {
+        if (subscriptionId == null || subscriptionId == -1) {
+            throw IllegalStateException(
+                if (isRetry) "الشريحة الأصلية للرسالة غير صالحة؛ لا يمكن إعادة الإرسال."
+                else "لا توجد شريحة اتصال صالحة للإرسال."
+            )
+        }
+        val activeSims = simCardManager.getActiveSimCards()
+        if (activeSims.isEmpty()) {
+            throw IllegalStateException("لا توجد شريحة اتصال نشطة لإرسال الرسالة.")
+        }
+        if (activeSims.none { it.subscriptionId == subscriptionId }) {
+            throw IllegalStateException(
+                if (isRetry) "الشريحة الأصلية للرسالة ($subscriptionId) أُزيلت أو لم تعد نشطة؛ لا يمكن إعادة الإرسال عبر شريحة أخرى."
+                else "الشريحة المختارة ($subscriptionId) أُزيلت أو لم تعد نشطة."
+            )
+        }
+        return try {
+            SmsManager.getSmsManagerForSubscriptionId(subscriptionId)
+        } catch (e: Exception) {
+            throw IllegalStateException("تعذر تهيئة مدير الرسائل للشريحة ($subscriptionId): ${e.message}", e)
+        }
+    }
+
+    /**
      * Encrypts, fragments (if needed), and transmits an SMS message.
      * Guaranteed rule from Section 7: ALL chunks are sent from the exact same SIM.
      */
@@ -72,6 +105,9 @@ class WaslSmsSender(
     ): Result<String> = withContext(Dispatchers.IO) {
         try {
             (context.applicationContext as? WaslApplication)?.awaitStartupRecovery()
+
+            // Validate active SIM and obtain SmsManager BEFORE reserving any cryptographic counter
+            val smsManager = resolveValidatedSmsManager(subscriptionId, isRetry = false)
 
             // 1. Atomically capture READY session snapshot & reserve unique Monotonic Counter
             // (prevents mixing S1 keys with S2 counter; in-flight S1 send stays on this snapshot)
@@ -117,14 +153,7 @@ class WaslSmsSender(
                 ciphertextWithTag = ciphertextWithTag
             )
 
-            // 5. Obtain fixed SmsManager for the designated SIM (All chunks use this SIM)
-            val smsManager = if (subscriptionId != null && subscriptionId != -1) {
-                SmsManager.getSmsManagerForSubscriptionId(subscriptionId)
-            } else {
-                SmsManager.getDefault()
-            }
-
-            // Verify that each packet strictly fits within a single SMS segment
+            // 5. Verify that each packet strictly fits within a single SMS segment using the validated SmsManager
             for (packet in packets) {
                 val smsBody = ChatMessageCodec.encode(packet)
                 val divided = smsManager.divideMessage(smsBody)
@@ -220,13 +249,9 @@ class WaslSmsSender(
                 )
             }
 
-            // Always use original SIM saved on message
+            // Always use original SIM saved on message; fail if removed without switching SIMs
             val originalSubId = initialMessage.simSubscriptionId
-            val smsManager = if (originalSubId != null && originalSubId != -1) {
-                SmsManager.getSmsManagerForSubscriptionId(originalSubId)
-            } else {
-                SmsManager.getDefault()
-            }
+            val smsManager = resolveValidatedSmsManager(originalSubId, isRetry = true)
 
             val ciphertextB64 = initialMessage.ciphertextBase64
                 ?: return@withContext Result.failure(IllegalStateException("لا توجد حمولة مشفرة محفوظة لإعادة الإرسال"))
@@ -360,9 +385,9 @@ class WaslSmsSender(
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
 
-                smsManager.sendTextMessage(
+                sendSmsPart(
+                    smsManager,
                     targetPhone,
-                    null,
                     smsBody,
                     sentIntent,
                     deliveredIntent
@@ -405,11 +430,7 @@ class WaslSmsSender(
         confirmMessageId: String,
         subscriptionId: Int?
     ) = withContext(Dispatchers.IO) {
-        val smsManager = if (subscriptionId != null && subscriptionId != -1) {
-            SmsManager.getSmsManagerForSubscriptionId(subscriptionId)
-        } else {
-            SmsManager.getDefault()
-        }
+        val smsManager = resolveValidatedSmsManager(subscriptionId, isRetry = false)
 
         val parts = smsManager.divideMessage(confirmPayload)
         val totalParts = parts.size
@@ -457,11 +478,7 @@ class WaslSmsSender(
         subscriptionId: Int?,
         isRekey: Boolean
     ) = withContext(Dispatchers.IO) {
-        val smsManager = if (subscriptionId != null && subscriptionId != -1) {
-            SmsManager.getSmsManagerForSubscriptionId(subscriptionId)
-        } else {
-            SmsManager.getDefault()
-        }
+        val smsManager = resolveValidatedSmsManager(subscriptionId, isRetry = false)
 
         val parts = smsManager.divideMessage(payload)
         val totalParts = parts.size

@@ -497,6 +497,330 @@ class Phase9AckAndManualHandshakeTest {
     }
 
     @Test
+    fun test_migration_3_4_expires_legacy_sessions_preserving_history_and_pinned_identity() {
+        val dbFile = File(context.cacheDir, "test_v3_to_v4_sessions_${System.nanoTime()}.db")
+        if (dbFile.exists()) dbFile.delete()
+
+        val factory = FrameworkSQLiteOpenHelperFactory()
+        val helper = factory.create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbFile.absolutePath)
+                .callback(object : SupportSQLiteOpenHelper.Callback(3) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL("""
+                            CREATE TABLE IF NOT EXISTS conversations (
+                                id TEXT NOT NULL PRIMARY KEY,
+                                contactName TEXT NOT NULL,
+                                phoneNumber TEXT NOT NULL,
+                                lastMessage TEXT,
+                                lastMessageTimestamp INTEGER NOT NULL,
+                                unreadCount INTEGER NOT NULL,
+                                handshakeStatus TEXT NOT NULL,
+                                defaultSubscriptionId INTEGER,
+                                rejectedAt INTEGER,
+                                currentRequestId TEXT,
+                                peerIdentityKeyBase64 TEXT,
+                                sessionKeyBase64 TEXT,
+                                inboundSessionKeyBase64 TEXT,
+                                nextOutboundCounter INTEGER NOT NULL,
+                                identityState TEXT NOT NULL,
+                                pendingConfirmationKeyBase64 TEXT,
+                                pendingConfirmMessageId TEXT,
+                                pendingConfirmTotalParts INTEGER NOT NULL DEFAULT 0,
+                                pendingConfirmSentIndices TEXT NOT NULL DEFAULT ''
+                            )
+                        """.trimIndent())
+                        db.execSQL("""
+                            CREATE TABLE IF NOT EXISTS handshake_requests (
+                                requestId TEXT NOT NULL PRIMARY KEY,
+                                conversationId TEXT NOT NULL,
+                                phoneNumber TEXT NOT NULL,
+                                isIncoming INTEGER NOT NULL,
+                                status TEXT NOT NULL,
+                                createdAt INTEGER NOT NULL,
+                                expiredAt INTEGER NOT NULL,
+                                rejectedAt INTEGER,
+                                ephemeralPrivateKeyBase64 TEXT,
+                                peerEphemeralPublicKeyBase64 TEXT
+                            )
+                        """.trimIndent())
+                        db.execSQL("""
+                            CREATE TABLE IF NOT EXISTS pending_message_chunks (
+                                conversationId TEXT NOT NULL,
+                                messageId TEXT NOT NULL,
+                                attemptId TEXT NOT NULL,
+                                chunkIndex INTEGER NOT NULL,
+                                totalChunks INTEGER NOT NULL,
+                                chunkPayloadBase64 TEXT NOT NULL,
+                                nonceBase64 TEXT NOT NULL,
+                                sequenceNumber INTEGER NOT NULL,
+                                receivedAt INTEGER NOT NULL,
+                                PRIMARY KEY(conversationId, messageId, attemptId, chunkIndex)
+                            )
+                        """.trimIndent())
+                        db.execSQL("""
+                            CREATE TABLE IF NOT EXISTS messages (
+                                conversationId TEXT NOT NULL,
+                                id TEXT NOT NULL,
+                                direction TEXT NOT NULL,
+                                content TEXT NOT NULL,
+                                timestamp INTEGER NOT NULL,
+                                status TEXT NOT NULL,
+                                simSubscriptionId INTEGER,
+                                totalParts INTEGER NOT NULL,
+                                deliveredParts INTEGER NOT NULL,
+                                nonceBase64 TEXT,
+                                chunkSequence INTEGER NOT NULL,
+                                attemptCount INTEGER NOT NULL,
+                                currentAttemptId TEXT NOT NULL,
+                                ciphertextBase64 TEXT,
+                                PRIMARY KEY(conversationId, id),
+                                FOREIGN KEY(conversationId) REFERENCES conversations(id) ON DELETE CASCADE
+                            )
+                        """.trimIndent())
+                        db.execSQL("""
+                            CREATE TABLE IF NOT EXISTS outbound_attempts (
+                                conversationId TEXT NOT NULL,
+                                messageId TEXT NOT NULL,
+                                attemptId TEXT NOT NULL,
+                                totalChunks INTEGER NOT NULL,
+                                sentChunks INTEGER NOT NULL,
+                                deliveredChunks INTEGER NOT NULL,
+                                sentIndices TEXT NOT NULL,
+                                deliveredIndices TEXT NOT NULL,
+                                status TEXT NOT NULL,
+                                createdAt INTEGER NOT NULL,
+                                PRIMARY KEY(conversationId, messageId, attemptId),
+                                FOREIGN KEY(conversationId, messageId) REFERENCES messages(conversationId, id) ON DELETE CASCADE
+                            )
+                        """.trimIndent())
+                        db.execSQL("""
+                            CREATE TABLE IF NOT EXISTS sim_preferences (
+                                phoneNumber TEXT NOT NULL PRIMARY KEY,
+                                subscriptionId INTEGER NOT NULL,
+                                updatedAt INTEGER NOT NULL
+                            )
+                        """.trimIndent())
+
+                        db.execSQL("CREATE INDEX IF NOT EXISTS index_pending_message_chunks_lookup ON pending_message_chunks (conversationId, messageId, attemptId)")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS index_pending_message_chunks_receivedAt ON pending_message_chunks (receivedAt)")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS index_messages_conversationId ON messages(conversationId)")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS index_messages_timestamp ON messages(timestamp)")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS index_outbound_attempts_conv_msg ON outbound_attempts (conversationId, messageId)")
+
+                        // 1. Legacy v3 READY conversation with PINNED_TOFU, active & historical requests, messages, and outbound_attempts
+                        db.execSQL("""
+                            INSERT INTO conversations VALUES (
+                                'conv-ready-v3', 'Ali', '+967770000020', 'hi', 2000, 0,
+                                'READY', 1, NULL, 'REQ_ACTIVE_READY', 'peer-ik-pinned', 'sk-old', 'ik-old', 15,
+                                'PINNED_TOFU', 'conf-old', 'cmid', 1, '0'
+                            )
+                        """.trimIndent())
+                        db.execSQL("""
+                            INSERT INTO handshake_requests VALUES
+                                ('REQ_ACTIVE_READY', 'conv-ready-v3', '+967770000020', 0, 'READY', 1500, 9999, NULL, NULL, 'eph1'),
+                                ('REQ_HIST_READY', 'conv-ready-v3', '+967770000020', 0, 'READY', 1000, 9999, NULL, NULL, 'eph0'),
+                                ('REQ_HIST_REJECTED', 'conv-ready-v3', '+967770000020', 1, 'REJECTED', 1100, 9999, 1150, NULL, 'eph2'),
+                                ('REQ_HIST_EXPIRED', 'conv-ready-v3', '+967770000020', 1, 'EXPIRED', 1200, 9999, NULL, NULL, 'eph3')
+                        """.trimIndent())
+                        db.execSQL("""
+                            INSERT INTO messages VALUES (
+                                'conv-ready-v3', 'msg-v3-1', 'OUTGOING', 'legacy message', 2000, 'DELIVERED',
+                                1, 1, 1, 'nonce1', 1, 1, '0001', 'cipher1'
+                            )
+                        """.trimIndent())
+                        db.execSQL("""
+                            INSERT INTO outbound_attempts VALUES (
+                                'conv-ready-v3', 'msg-v3-1', '0001', 1, 1, 1, '0', '0', 'DELIVERED', 2000
+                            )
+                        """.trimIndent())
+
+                        // 2. Legacy v3 AWAITING_ACK conversation (with non-null rejectedAt to verify clearing)
+                        db.execSQL("""
+                            INSERT INTO conversations VALUES (
+                                'conv-ack-v3', 'Sara', '+967770000021', NULL, 2000, 0,
+                                'AWAITING_ACK', NULL, 1500, 'REQ_AWAITING_ACK', 'peer-ik-sara', 'sk-ack', 'ik-ack', 1,
+                                'PINNED_TOFU', 'conf-ack', NULL, 0, ''
+                            )
+                        """.trimIndent())
+                        db.execSQL("""
+                            INSERT INTO handshake_requests VALUES (
+                                'REQ_AWAITING_ACK', 'conv-ack-v3', '+967770000021', 0, 'AWAITING_ACK', 2000, 9999, NULL, 'eph-priv-ack', 'eph-peer'
+                            )
+                        """.trimIndent())
+
+                        // 3. KEY_CHANGED_ALERT conversation (must remain untouched)
+                        db.execSQL("""
+                            INSERT INTO conversations VALUES (
+                                'conv-alert-v3', 'Alert2', '+967770000022', NULL, 2000, 0,
+                                'KEY_CHANGED_ALERT', NULL, NULL, 'REQ_ALERT_2', 'peer-ik-alert', NULL, NULL, 1,
+                                'KEY_CHANGED_ALERT', NULL, NULL, 0, ''
+                            )
+                        """.trimIndent())
+                        db.execSQL("""
+                            INSERT INTO handshake_requests VALUES (
+                                'REQ_ALERT_2', 'conv-alert-v3', '+967770000022', 1, 'WAITING', 2000, 9999, NULL, 'eph-priv-alert', 'eph-peer-alert'
+                            )
+                        """.trimIndent())
+
+                        // 4. Remaining 4 target statuses: PENDING_CONFIRM_SEND, ESTABLISHING, RESPONSE_RECEIVED, WAITING (PINNED_TOFU)
+                        db.execSQL("""
+                            INSERT INTO conversations VALUES
+                                ('conv-pconf-v3', 'PConf', '+967770000023', NULL, 2000, 0, 'PENDING_CONFIRM_SEND', NULL, NULL, 'REQ_PCONF', 'peer-ik-pconf', NULL, NULL, 1, 'PINNED_TOFU', NULL, 'cmid-p', 2, '0'),
+                                ('conv-est-v3', 'Est', '+967770000024', NULL, 2000, 0, 'ESTABLISHING', NULL, NULL, 'REQ_EST', 'peer-ik-est', NULL, NULL, 1, 'PINNED_TOFU', NULL, NULL, 0, ''),
+                                ('conv-resp-v3', 'Resp', '+967770000025', NULL, 2000, 0, 'RESPONSE_RECEIVED', NULL, NULL, 'REQ_RESP', 'peer-ik-resp', NULL, NULL, 1, 'PINNED_TOFU', NULL, NULL, 0, ''),
+                                ('conv-wait-pinned-v3', 'WaitPin', '+967770000026', NULL, 2000, 0, 'WAITING', NULL, NULL, 'REQ_WAIT_PINNED', 'peer-ik-wait', NULL, NULL, 1, 'PINNED_TOFU', NULL, NULL, 0, '')
+                        """.trimIndent())
+                        db.execSQL("""
+                            INSERT INTO handshake_requests VALUES
+                                ('REQ_PCONF', 'conv-pconf-v3', '+967770000023', 0, 'PENDING_CONFIRM_SEND', 2000, 9999, NULL, 'eph-priv-pconf', 'eph-peer'),
+                                ('REQ_EST', 'conv-est-v3', '+967770000024', 0, 'ESTABLISHING', 2000, 9999, NULL, 'eph-priv-est', 'eph-peer'),
+                                ('REQ_RESP', 'conv-resp-v3', '+967770000025', 1, 'ACCEPTED', 2000, 9999, NULL, 'eph-priv-acc', 'eph-peer'),
+                                ('REQ_WAIT_PINNED', 'conv-wait-pinned-v3', '+967770000026', 0, 'WAITING', 2000, 9999, NULL, 'eph-priv-waitp', NULL),
+                                ('REQ_UNLINKED_WAITING', 'conv-ready-v3', '+967770000020', 1, 'WAITING', 1400, 9999, NULL, 'eph-priv-unlinked', 'eph-peer')
+                        """.trimIndent())
+
+                        // 5. Conversations whose currentRequestId points to REJECTED / EXPIRED request rows
+                        db.execSQL("""
+                            INSERT INTO conversations VALUES
+                                ('conv-wait-rej-ptr', 'PtrRej', '+967770000027', NULL, 2000, 0, 'WAITING', NULL, NULL, 'REQ_PTR_REJECTED', 'peer-ik-pr', NULL, NULL, 1, 'PINNED_TOFU', NULL, NULL, 0, ''),
+                                ('conv-wait-exp-ptr', 'PtrExp', '+967770000028', NULL, 2000, 0, 'WAITING', NULL, NULL, 'REQ_PTR_EXPIRED', 'peer-ik-pe', NULL, NULL, 1, 'PINNED_TOFU', NULL, NULL, 0, '')
+                        """.trimIndent())
+                        db.execSQL("""
+                            INSERT INTO handshake_requests VALUES
+                                ('REQ_PTR_REJECTED', 'conv-wait-rej-ptr', '+967770000027', 1, 'REJECTED', 2000, 9999, 2100, NULL, 'eph-peer'),
+                                ('REQ_PTR_EXPIRED', 'conv-wait-exp-ptr', '+967770000028', 1, 'EXPIRED', 2000, 9999, NULL, NULL, 'eph-peer')
+                        """.trimIndent())
+
+                        // 6. Conversation already in REJECTED state (must remain untouched)
+                        db.execSQL("""
+                            INSERT INTO conversations VALUES (
+                                'conv-rej-v3', 'RejConv', '+967770000029', 'rejected', 1800, 0,
+                                'REJECTED', NULL, 1800, 'REQ_CONV_REJ', 'peer-ik-rej', NULL, NULL, 1,
+                                'PINNED_TOFU', NULL, NULL, 0, ''
+                            )
+                        """.trimIndent())
+                        db.execSQL("""
+                            INSERT INTO handshake_requests VALUES (
+                                'REQ_CONV_REJ', 'conv-rej-v3', '+967770000029', 0, 'REJECTED', 1700, 9999, 1800, NULL, NULL
+                            )
+                        """.trimIndent())
+                    }
+
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                })
+                .build()
+        )
+        helper.writableDatabase.close()
+        helper.close()
+
+        val migratedDb = Room.databaseBuilder(context, WaslDatabase::class.java, dbFile.absolutePath)
+            .addMigrations(WaslDatabase.MIGRATION_1_2, WaslDatabase.MIGRATION_2_3, WaslDatabase.MIGRATION_3_4)
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            runBlocking {
+                val readyConv = migratedDb.conversationDao().getConversationById("conv-ready-v3")!!
+                assertEquals("EXPIRED", readyConv.handshakeStatus)
+                assertNull(readyConv.currentRequestId)
+                assertNull(readyConv.rejectedAt)
+                assertNull(readyConv.sessionKeyBase64)
+                assertNull(readyConv.inboundSessionKeyBase64)
+                assertNull(readyConv.pendingConfirmationKeyBase64)
+                assertNull(readyConv.pendingConfirmMessageId)
+                assertEquals(0, readyConv.pendingConfirmTotalParts)
+                assertEquals("", readyConv.pendingConfirmSentIndices)
+                assertNull(readyConv.sharedPacketConvId)
+                assertEquals(1L, readyConv.nextOutboundCounter)
+                assertEquals("MANUAL", readyConv.handshakeMode)
+                assertEquals("peer-ik-pinned", readyConv.peerIdentityKeyBase64)
+                assertEquals("PINNED_TOFU", readyConv.identityState)
+
+                val msg = migratedDb.messageDao().getMessageByConversationAndId("conv-ready-v3", "msg-v3-1")
+                assertNotNull(msg)
+                assertEquals("legacy message", msg!!.content)
+
+                val attempt = migratedDb.outboundAttemptDao().getAttempt("conv-ready-v3", "msg-v3-1", "0001")
+                assertNotNull(attempt)
+                assertEquals("DELIVERED", attempt!!.status)
+
+                assertEquals("EXPIRED", migratedDb.handshakeDao().getByRequestId("REQ_ACTIVE_READY")!!.status)
+                assertEquals("READY", migratedDb.handshakeDao().getByRequestId("REQ_HIST_READY")!!.status)
+                assertEquals("REJECTED", migratedDb.handshakeDao().getByRequestId("REQ_HIST_REJECTED")!!.status)
+                assertEquals("EXPIRED", migratedDb.handshakeDao().getByRequestId("REQ_HIST_EXPIRED")!!.status)
+
+                val ackConv = migratedDb.conversationDao().getConversationById("conv-ack-v3")!!
+                assertEquals("EXPIRED", ackConv.handshakeStatus)
+                assertNull(ackConv.currentRequestId)
+                assertNull(ackConv.rejectedAt)
+                assertNull(ackConv.sessionKeyBase64)
+                val ackReq = migratedDb.handshakeDao().getByRequestId("REQ_AWAITING_ACK")!!
+                assertEquals("EXPIRED", ackReq.status)
+                assertNull(ackReq.ephemeralPrivateKeyBase64)
+
+                val alertConv = migratedDb.conversationDao().getConversationById("conv-alert-v3")!!
+                assertEquals("KEY_CHANGED_ALERT", alertConv.handshakeStatus)
+                assertEquals("KEY_CHANGED_ALERT", alertConv.identityState)
+                assertEquals("peer-ik-alert", alertConv.peerIdentityKeyBase64)
+                val alertReq2 = migratedDb.handshakeDao().getByRequestId("REQ_ALERT_2")!!
+                assertEquals("WAITING", alertReq2.status)
+                assertEquals("eph-priv-alert", alertReq2.ephemeralPrivateKeyBase64)
+                assertEquals("eph-peer-alert", alertReq2.peerEphemeralPublicKeyBase64)
+
+                // Verify remaining 4 conversation statuses + pending requests cleanup & ephemeral key clearing
+                val pconfConv = migratedDb.conversationDao().getConversationById("conv-pconf-v3")!!
+                assertEquals("EXPIRED", pconfConv.handshakeStatus)
+                assertNull(pconfConv.currentRequestId)
+                assertNull(pconfConv.pendingConfirmMessageId)
+                assertEquals(0, pconfConv.pendingConfirmTotalParts)
+                assertEquals("", pconfConv.pendingConfirmSentIndices)
+                val pconfReq = migratedDb.handshakeDao().getByRequestId("REQ_PCONF")!!
+                assertEquals("EXPIRED", pconfReq.status)
+                assertNull(pconfReq.ephemeralPrivateKeyBase64)
+
+                val estConv = migratedDb.conversationDao().getConversationById("conv-est-v3")!!
+                assertEquals("EXPIRED", estConv.handshakeStatus)
+                val estReq = migratedDb.handshakeDao().getByRequestId("REQ_EST")!!
+                assertEquals("EXPIRED", estReq.status)
+                assertNull(estReq.ephemeralPrivateKeyBase64)
+
+                val respConv = migratedDb.conversationDao().getConversationById("conv-resp-v3")!!
+                assertEquals("EXPIRED", respConv.handshakeStatus)
+                val accReq = migratedDb.handshakeDao().getByRequestId("REQ_RESP")!!
+                assertEquals("EXPIRED", accReq.status)
+                assertNull(accReq.ephemeralPrivateKeyBase64)
+
+                val waitPinConv = migratedDb.conversationDao().getConversationById("conv-wait-pinned-v3")!!
+                assertEquals("EXPIRED", waitPinConv.handshakeStatus)
+                assertEquals("PINNED_TOFU", waitPinConv.identityState)
+                assertEquals("peer-ik-wait", waitPinConv.peerIdentityKeyBase64)
+                val waitPinReq = migratedDb.handshakeDao().getByRequestId("REQ_WAIT_PINNED")!!
+                assertEquals("EXPIRED", waitPinReq.status)
+                assertNull(waitPinReq.ephemeralPrivateKeyBase64)
+
+                val unlinkedWaitReq = migratedDb.handshakeDao().getByRequestId("REQ_UNLINKED_WAITING")!!
+                assertEquals("EXPIRED", unlinkedWaitReq.status)
+                assertNull(unlinkedWaitReq.ephemeralPrivateKeyBase64)
+
+                // Verify REJECTED / EXPIRED request rows referenced by currentRequestId stay untouched
+                assertEquals("REJECTED", migratedDb.handshakeDao().getByRequestId("REQ_PTR_REJECTED")!!.status)
+                assertEquals("EXPIRED", migratedDb.handshakeDao().getByRequestId("REQ_PTR_EXPIRED")!!.status)
+
+                // Verify REJECTED conversation stays untouched
+                val rejConv = migratedDb.conversationDao().getConversationById("conv-rej-v3")!!
+                assertEquals("REJECTED", rejConv.handshakeStatus)
+                assertEquals(1800L, rejConv.rejectedAt)
+                assertEquals("REQ_CONV_REJ", rejConv.currentRequestId)
+                assertEquals("REJECTED", migratedDb.handshakeDao().getByRequestId("REQ_CONV_REJ")!!.status)
+            }
+        } finally {
+            migratedDb.close()
+            dbFile.delete()
+        }
+    }
+
+    @Test
     fun test_handshake_packet_codec_bounds_and_divideMessage_compatibility() {
         val initRes = aliceHandshake.createInitRequest(fixedTimestamp = 1700000000000L)
         assertTrue(initRes.smsPayload.length <= HandshakePacketCodec.MAX_HANDSHAKE_PACKET_CHARS)

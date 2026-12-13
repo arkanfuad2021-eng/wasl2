@@ -5,9 +5,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -16,7 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -27,7 +29,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.wasl.secure.R
 import com.wasl.secure.core.theme.LocalWaslColors
 
@@ -74,7 +79,8 @@ fun MessageInputBar(
                     value = text,
                     onValueChange = onTextChanged,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(
-                        color = customColors.textPrimary
+                        color = customColors.textPrimary,
+                        textDirection = TextDirection.Content
                     ),
                     cursorBrush = SolidColor(customColors.sentBubble),
                     modifier = Modifier.fillMaxWidth()
@@ -83,23 +89,36 @@ fun MessageInputBar(
 
             Spacer(modifier = Modifier.width(8.dp))
 
-            // Dual-Action Send Button (Click: Send, Long-Click: Choose SIM)
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(if (text.isNotBlank()) customColors.sentBubble else customColors.sentBubble.copy(alpha = 0.4f))
-                    .combinedClickable(
-                        onClick = { if (text.isNotBlank()) onSendClick() },
-                        onLongClick = onSendLongClick
-                    ),
-                contentAlignment = Alignment.Center
+            // Dual-Action Send Button (Click: Send, Long-Click: Choose SIM) + Active SIM Label
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Icon(
-                    imageVector = Icons.Default.Send,
-                    contentDescription = "Send",
-                    tint = Color.White,
-                    modifier = Modifier.size(20.dp)
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(if (text.isNotBlank()) customColors.sentBubble else customColors.sentBubble.copy(alpha = 0.4f))
+                        .combinedClickable(
+                            onClick = { if (text.isNotBlank()) onSendClick() },
+                            onLongClick = onSendLongClick
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Send,
+                        contentDescription = "Send",
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = simDisplayName?.takeIf { it.isNotBlank() } ?: "لا توجد شريحة",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontSize = 10.sp,
+                    color = if (simDisplayName.isNullOrBlank()) MaterialTheme.colorScheme.error else customColors.securityBadgeText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }

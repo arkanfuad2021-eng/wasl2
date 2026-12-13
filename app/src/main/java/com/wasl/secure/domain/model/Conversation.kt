@@ -31,7 +31,7 @@ data class Conversation(
     val rejectedAt: Long? = null,
     val currentRequestId: String? = null,
     val sharedPacketConvId: String? = null,
-    val handshakeMode: HandshakeMode = HandshakeMode.AUTO_SMS,
+    val handshakeMode: HandshakeMode = HandshakeMode.MANUAL,
     val pendingHandshakeType: String? = null,
     val pendingHandshakeSendAttemptId: String? = null,
     val pendingHandshakeTotalParts: Int = 0,
@@ -49,7 +49,9 @@ data class Conversation(
     val pendingRekeyPayload: String? = null,
     val previousRequestId: String? = null,
     val previousSharedPacketConvId: String? = null,
-    val previousSessionRetiredAt: Long? = null
+    val previousSessionRetiredAt: Long? = null,
+    val lastMessageStatus: MessageStatus? = null,
+    val lastMessageDirection: MessageDirection? = null
 ) {
     val hasPreviousSession: Boolean
         get() = previousRequestId != null ||

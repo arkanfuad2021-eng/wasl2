@@ -72,7 +72,8 @@ class WaslSmsReceiver : BroadcastReceiver() {
                 if (ChatMessageCodec.isEncryptedChatMessage(smsBody)) {
                     processIncomingEncryptedMessage(context, app, smsBody, originatingAddress)
                 } else if (HandshakePacketCodec.isWaslHandshakeMessage(smsBody)) {
-                    processIncomingHandshake(context, app, smsBody, originatingAddress)
+                    // Handshake is strictly MANUAL (copy/paste); ignore incoming WASL1: SMS packets.
+                    return@launch
                 }
             } finally {
                 pendingResult.finish()
