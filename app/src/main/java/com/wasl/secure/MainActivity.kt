@@ -72,6 +72,7 @@ import com.wasl.secure.presentation.handshake.ManualHandshakeStageInfo
 import com.wasl.secure.core.util.YemenPhoneUtils
 import com.wasl.secure.data.local.entity.ConversationEntity
 import com.wasl.secure.data.local.entity.HandshakeEntity
+import com.wasl.secure.data.local.entity.MessageEntity
 import com.wasl.secure.domain.model.Conversation
 import com.wasl.secure.domain.model.HandshakeStatus
 import com.wasl.secure.domain.model.Message
