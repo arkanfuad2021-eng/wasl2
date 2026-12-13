@@ -4,8 +4,16 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -63,6 +71,7 @@ import com.wasl.secure.core.theme.ThmanyahBlack
 import com.wasl.secure.core.theme.WaslAmberPending
 import com.wasl.secure.core.theme.WaslEmeraldActive
 import com.wasl.secure.core.theme.WaslRoseReject
+import com.wasl.secure.core.theme.WaslTealPrimary
 import com.wasl.secure.domain.model.Conversation
 import com.wasl.secure.domain.model.HandshakeMode
 import com.wasl.secure.domain.model.HandshakeStatus
@@ -102,7 +111,9 @@ fun ConversationScreen(
     onAcceptRekey: () -> Unit = {},
     onDismissRekey: () -> Unit = {},
     onOpenManualHandshake: () -> Unit = {},
-    onRetryPendingHandshake: () -> Unit = {}
+    onRetryPendingHandshake: () -> Unit = {},
+    onSelectHandshakeMode: (HandshakeMode) -> Unit = {},
+    onOpenManualPaste: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val customColors = LocalWaslColors.current
@@ -296,7 +307,7 @@ fun ConversationScreen(
                                 }
                             }
                         }
-                    } else if (isManual && hasManualAckPayload) {
+                    } else if (isManual && hasManualAckPayload && messages.isEmpty()) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -308,13 +319,13 @@ fun ConversationScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "📋 تتوفر حزمة ACK محفوظة للمشاركة اليدوية",
+                                    text = "📋 تتوفر حزمة إقرار الجاهزية للمشاركة اليدوية",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = customColors.textSecondary,
                                     modifier = Modifier.weight(1f)
                                 )
                                 TextButton(onClick = onOpenManualHandshake) {
-                                    Text("نسخ ACK", color = customColors.sentBubble)
+                                    Text("نسخ الإقرار", color = customColors.sentBubble, fontFamily = ThmanyahBlack)
                                 }
                             }
                         }
@@ -409,17 +420,17 @@ fun ConversationScreen(
                                     }
                                 }
                             } else if (conversation.currentRequestId == null) {
-                                // Handle legacy NEW conversations previously stored as WAITING without an active requestId
-                                Button(
-                                    onClick = onInitiateHandshake,
-                                    colors = ButtonDefaults.buttonColors(containerColor = customColors.sentBubble),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text("إرسال طلب مصافحة مشفرة (Handshake SMS)")
-                                }
+                                HandshakeStartModeChooser(
+                                    conversationId = conversation.id,
+                                    onSelectModeAndInitiate = { mode ->
+                                        onSelectHandshakeMode(mode)
+                                        onInitiateHandshake()
+                                    },
+                                    onOpenManualPaste = {
+                                        onSelectHandshakeMode(HandshakeMode.MANUAL)
+                                        onOpenManualPaste()
+                                    }
+                                )
                             } else {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     Text(
@@ -544,16 +555,17 @@ fun ConversationScreen(
                             }
                         }
                         else -> {
-                            Button(
-                                onClick = onInitiateHandshake,
-                                colors = ButtonDefaults.buttonColors(containerColor = customColors.sentBubble),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("إرسال طلب مصافحة مشفرة (Handshake SMS)")
-                            }
+                            HandshakeStartModeChooser(
+                                conversationId = conversation.id,
+                                onSelectModeAndInitiate = { mode ->
+                                    onSelectHandshakeMode(mode)
+                                    onInitiateHandshake()
+                                },
+                                onOpenManualPaste = {
+                                    onSelectHandshakeMode(HandshakeMode.MANUAL)
+                                    onOpenManualPaste()
+                                }
+                            )
                         }
                     }
                 }
@@ -587,10 +599,14 @@ fun ConversationScreen(
                                 .padding(horizontal = 14.dp, vertical = 6.dp)
                         ) {
                             Text(
-                                text = if (conversation.handshakeStatus == HandshakeStatus.READY)
-                                    "🔒 " + stringResource(R.string.handshake_completed)
-                                else
-                                    "🔒 محادثة عبر شبكة الرسائل الخلوية - بدون إنترنت",
+                                text = when {
+                                    conversation.handshakeStatus == HandshakeStatus.READY && messages.isNotEmpty() ->
+                                        "🔒 محادثة مشفرة"
+                                    conversation.handshakeStatus == HandshakeStatus.READY ->
+                                        "🔒 " + stringResource(R.string.handshake_completed)
+                                    else ->
+                                        "🔒 محادثة عبر شبكة الرسائل الخلوية - بدون إنترنت"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = customColors.securityBadgeText,
                                 fontSize = 11.sp
@@ -767,5 +783,101 @@ fun ConversationScreen(
             },
             onDismiss = { showSimDialog = false }
         )
+    }
+}
+
+@Composable
+private fun HandshakeStartModeChooser(
+    conversationId: String,
+    onSelectModeAndInitiate: (HandshakeMode) -> Unit,
+    onOpenManualPaste: () -> Unit
+) {
+    val customColors = LocalWaslColors.current
+    var selectedMode by remember(conversationId) { mutableStateOf<HandshakeMode?>(null) }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            listOf(
+                HandshakeMode.AUTO_SMS to "📩 تلقائي (SMS)",
+                HandshakeMode.MANUAL to "🔐 يدوي (نسخ/لصق)"
+            ).forEach { (mode, label) ->
+                val isSelected = selectedMode == mode
+                val containerColor = if (isSelected) WaslTealPrimary else WaslTealPrimary.copy(alpha = 0.15f)
+                val borderColor = if (isSelected) androidx.compose.ui.graphics.Color(0xFF14B8A6) else WaslTealPrimary.copy(alpha = 0.45f)
+                val textColor = if (isSelected) androidx.compose.ui.graphics.Color.White else customColors.textPrimary
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(containerColor)
+                        .border(1.5.dp, borderColor, RoundedCornerShape(12.dp))
+                        .clickable { selectedMode = mode }
+                        .padding(vertical = 11.dp, horizontal = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = label,
+                        fontFamily = ThmanyahBlack,
+                        fontSize = 12.sp,
+                        color = textColor
+                    )
+                }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = selectedMode == HandshakeMode.AUTO_SMS,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            Button(
+                onClick = { onSelectModeAndInitiate(HandshakeMode.AUTO_SMS) },
+                colors = ButtonDefaults.buttonColors(containerColor = customColors.sentBubble),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("إرسال طلب مصافحة مشفرة (SMS)", fontFamily = ThmanyahBlack)
+            }
+        }
+
+        AnimatedVisibility(
+            visible = selectedMode == HandshakeMode.MANUAL,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Button(
+                    onClick = { onSelectModeAndInitiate(HandshakeMode.MANUAL) },
+                    colors = ButtonDefaults.buttonColors(containerColor = customColors.sentBubble),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("⚡ توليد", fontFamily = ThmanyahBlack)
+                }
+                OutlinedButton(
+                    onClick = onOpenManualPaste,
+                    border = BorderStroke(1.5.dp, WaslAmberPending),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = WaslAmberPending.copy(alpha = 0.12f)
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("📋 لصق", fontFamily = ThmanyahBlack, color = WaslAmberPending)
+                }
+            }
+        }
     }
 }

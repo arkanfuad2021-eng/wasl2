@@ -68,6 +68,7 @@ import com.wasl.secure.core.theme.WaslTheme
 import com.wasl.secure.core.protocol.HandshakePacketCodec
 import com.wasl.secure.domain.model.HandshakeMode
 import com.wasl.secure.presentation.handshake.ManualHandshakeBottomSheet
+import com.wasl.secure.presentation.handshake.ManualHandshakeStageInfo
 import com.wasl.secure.core.util.YemenPhoneUtils
 import com.wasl.secure.data.local.entity.ConversationEntity
 import com.wasl.secure.data.local.entity.HandshakeEntity
@@ -567,6 +568,8 @@ fun WaslAppNavigation(
                         (previousHandshakeReq?.let { it.isIncoming && it.status == "READY" && !it.ackPayload.isNullOrBlank() } == true)
                     )
 
+                var selectedModeOverride by remember(conversationId) { mutableStateOf<HandshakeMode?>(null) }
+
                 ConversationScreen(
                     conversation = conversation,
                     messages = messages,
@@ -608,6 +611,10 @@ fun WaslAppNavigation(
                     },
                     onInitiateHandshake = {
                         scope.launch(Dispatchers.IO) {
+                            val effectiveMode = selectedModeOverride ?: conversation.handshakeMode
+                            if (selectedModeOverride != null) {
+                                app.database.conversationDao().updateHandshakeMode(conversation.id, effectiveMode.name)
+                            }
                             val res = app.handshakeSessionCoordinator.startOutgoingHandshake(
                                 conversationId = conversation.id,
                                 targetPhone = conversation.phoneNumber,
@@ -615,7 +622,7 @@ fun WaslAppNavigation(
                             )
                             withContext(Dispatchers.Main) {
                                 if (res.isSuccess) {
-                                    if (conversation.handshakeMode == HandshakeMode.MANUAL) {
+                                    if (effectiveMode == HandshakeMode.MANUAL) {
                                         showManualHandshakeSheet = true
                                     } else {
                                         Toast.makeText(context, "تم إرسال طلب المصافحة عبر SMS", Toast.LENGTH_SHORT).show()
@@ -857,6 +864,19 @@ fun WaslAppNavigation(
                     onOpenManualHandshake = {
                         showManualHandshakeSheet = true
                     },
+                    onSelectHandshakeMode = { mode ->
+                        selectedModeOverride = mode
+                        scope.launch(Dispatchers.IO) {
+                            app.database.conversationDao().updateHandshakeMode(conversation.id, mode.name)
+                        }
+                    },
+                    onOpenManualPaste = {
+                        selectedModeOverride = HandshakeMode.MANUAL
+                        showManualHandshakeSheet = true
+                        scope.launch(Dispatchers.IO) {
+                            app.database.conversationDao().updateHandshakeMode(conversation.id, HandshakeMode.MANUAL.name)
+                        }
+                    },
                     onRetryPendingHandshake = {
                         scope.launch(Dispatchers.IO) {
                             try {
@@ -1026,20 +1046,110 @@ fun WaslAppNavigation(
                         else -> Pair(null, null)
                     }
 
+                    val isRekeyFlow = convEntity.handshakeStatus == "READY" && convEntity.activeRekeyRequestId != null
+                    val activeType = if (isRekeyFlow) convEntity.pendingRekeySendType else convEntity.pendingHandshakeType
+                    val activeStatus = if (isRekeyFlow) convEntity.activeRekeyStatus else convEntity.handshakeStatus
+                    val activeReqId = if (isRekeyFlow) convEntity.activeRekeyRequestId else convEntity.currentRequestId
+
+                    val computedStageInfo = when {
+                        convEntity.handshakeStatus == "READY" && !isRekeyFlow -> ManualHandshakeStageInfo(
+                            stageKey = "READY_${activeReqId ?: "none"}",
+                            completedSteps = 4,
+                            activeStep = 5,
+                            outgoingStepNumber = 4,
+                            outgoingTag = "إقرار الجاهزية",
+                            incomingStepNumber = 4,
+                            incomingTag = "إقرار الجاهزية",
+                            pasteTitle = "",
+                            pasteButtonLabel = "",
+                            guidance = "القناة مشفرة وجاهزة ✓ — انسخ «إقرار الجاهزية» وأرسله للطرف الآخر إذا لم يكتمل لديه بعد.",
+                            isReady = true
+                        )
+                        activeType == "INIT" -> ManualHandshakeStageInfo(
+                            stageKey = "INIT_${activeReqId ?: "none"}",
+                            completedSteps = 1,
+                            activeStep = 2,
+                            outgoingStepNumber = 1,
+                            outgoingTag = "طلب البدء",
+                            incomingStepNumber = 2,
+                            incomingTag = "رد القبول",
+                            pasteTitle = "الصق «رد القبول» الوارد:",
+                            pasteButtonLabel = "اعتماد الرد وتوليد «تأكيد المفاتيح»",
+                            guidance = "انسخ «طلب البدء» وأرسله للطرف الآخر، ثم الصق «رد القبول» عندما يصلك."
+                        )
+                        activeType == "CONF" || activeStatus in listOf("PENDING_CONFIRM_SEND", "AWAITING_ACK") -> ManualHandshakeStageInfo(
+                            stageKey = "CONF_${activeReqId ?: "none"}",
+                            completedSteps = 3,
+                            activeStep = 4,
+                            outgoingStepNumber = 3,
+                            outgoingTag = "تأكيد المفاتيح",
+                            incomingStepNumber = 4,
+                            incomingTag = "إقرار الجاهزية",
+                            pasteTitle = "الصق «إقرار الجاهزية» النهائي:",
+                            pasteButtonLabel = "إتمام المصادقة وفتح المحادثة",
+                            guidance = "انسخ «تأكيد المفاتيح» وأرسله للطرف الآخر، ثم الصق «إقرار الجاهزية» الأخير هنا."
+                        )
+                        activeType == "RESP" || isIncomingAcceptedHandshake -> ManualHandshakeStageInfo(
+                            stageKey = "RESP_${activeReqId ?: "none"}",
+                            completedSteps = 2,
+                            activeStep = 3,
+                            outgoingStepNumber = 2,
+                            outgoingTag = "رد القبول",
+                            incomingStepNumber = 3,
+                            incomingTag = "تأكيد المفاتيح",
+                            pasteTitle = "الصق «تأكيد المفاتيح» الوارد:",
+                            pasteButtonLabel = "تفعيل المحادثة وتوليد «إقرار الجاهزية»",
+                            guidance = "انسخ «رد القبول» وأرسله للطرف الآخر، ثم الصق «تأكيد المفاتيح» عندما يصلك."
+                        )
+                        else -> ManualHandshakeStageInfo(
+                            stageKey = "PASTE_INIT_${activeReqId ?: "none"}",
+                            completedSteps = 0,
+                            activeStep = 1,
+                            outgoingStepNumber = null,
+                            outgoingTag = null,
+                            incomingStepNumber = 1,
+                            incomingTag = "طلب البدء",
+                            pasteTitle = "الصق «طلب البدء» الوارد:",
+                            pasteButtonLabel = "قبول الطلب وتوليد «رد القبول»",
+                            guidance = "الصق حزمة «طلب البدء» القادمة من الهاتف الآخر."
+                        )
+                    }
+
                     ManualHandshakeBottomSheet(
                         contactName = conversation.contactName,
                         outgoingPacketLabel = outgoingLabel,
                         outgoingPayload = outgoingPayload,
                         secondaryPacketLabel = secondaryLabel,
                         secondaryPayload = secondaryPayload,
+                        stageInfo = computedStageInfo,
                         onSubmitIncomingPacket = { pastedText ->
                             val decoded = HandshakePacketCodec.decode(pastedText)
                             if (decoded != null) {
                                 scope.launch(Dispatchers.IO) {
+                                    app.database.conversationDao().updateHandshakeMode(conversation.id, HandshakeMode.MANUAL.name)
+                                    val wasReadyBefore = convEntity.handshakeStatus == "READY"
                                     app.handshakeSessionCoordinator.handleIncomingHandshakePacket(
                                         packet = decoded,
                                         fromPhone = conversation.phoneNumber
                                     )
+                                    if (decoded is com.wasl.secure.core.protocol.HandshakePacket.Init) {
+                                        val req = app.database.handshakeDao().getByRequestId(decoded.requestId)
+                                        if (req != null && req.isIncoming && req.status == "WAITING") {
+                                            app.handshakeSessionCoordinator.acceptIncomingRequest(
+                                                conversationId = conversation.id,
+                                                requestId = decoded.requestId,
+                                                subscriptionId = activeSubId
+                                            )
+                                        }
+                                    }
+                                    val updatedConv = app.database.conversationDao().getConversationById(conversation.id)
+                                    val becameReady = !wasReadyBefore && updatedConv?.handshakeStatus == "READY"
+                                    val rekeyFinished = wasReadyBefore && isRekeyFlow && updatedConv?.activeRekeyRequestId == null
+                                    if (becameReady || rekeyFinished) {
+                                        withContext(Dispatchers.Main) {
+                                            showManualHandshakeSheet = false
+                                        }
+                                    }
                                 }
                             }
                         },
