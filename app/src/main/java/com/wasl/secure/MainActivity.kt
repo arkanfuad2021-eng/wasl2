@@ -524,7 +524,10 @@ fun WaslAppNavigation(
                             totalParts = m.totalParts,
                             deliveredParts = m.deliveredParts,
                             sessionPacketConvId = m.sessionPacketConvId,
-                            handshakeRequestId = m.handshakeRequestId
+                            handshakeRequestId = m.handshakeRequestId,
+                            senderPhone = m.senderPhone,
+                            peerPhone = m.peerPhone,
+                            carrierName = m.carrierName
                         )
                     }
                 }
@@ -586,11 +589,41 @@ fun WaslAppNavigation(
 
                 var selectedModeOverride by remember(conversationId) { mutableStateOf<HandshakeMode?>(null) }
 
+                val alternatePhones by remember(conversationId) {
+                    app.database.conversationAlternatePhoneDao().observeForConversation(conversationId)
+                }.collectAsState(initial = emptyList())
+
+                var selectedTargetPhone by remember(conversationId) {
+                    mutableStateOf(conversation.phoneNumber)
+                }
+
                 ConversationScreen(
                     conversation = conversation,
                     messages = messages,
                     availableSims = activeSims,
                     currentSubId = activeSubId,
+                    alternatePhones = alternatePhones,
+                    selectedTargetPhone = selectedTargetPhone,
+                    onSelectTargetPhone = { chosenPhone ->
+                        selectedTargetPhone = chosenPhone
+                        val chosenDigits = YemenPhoneUtils.extractComparableKey(chosenPhone)
+                        val primaryDigits = YemenPhoneUtils.extractComparableKey(conversation.phoneNumber)
+                        if (chosenDigits == primaryDigits) {
+                            scope.launch(Dispatchers.IO) {
+                                val resolved = app.simCardManager.resolveEffectiveSimForConversation(conversationId)
+                                withContext(Dispatchers.Main) {
+                                    activeSubId = resolved
+                                }
+                            }
+                        } else {
+                            val altPrefSubId = alternatePhones
+                                .find { it.comparableDigits == chosenDigits }
+                                ?.preferredSubscriptionId
+                            if (altPrefSubId != null && activeSims.any { it.subscriptionId == altPrefSubId }) {
+                                activeSubId = altPrefSubId
+                            }
+                        }
+                    },
                     warnHighSmsParts = warnHighSmsParts,
                     isIncomingPendingHandshake = isIncomingPendingHandshake,
                     isIncomingAcceptedHandshake = isIncomingAcceptedHandshake,
@@ -600,12 +633,12 @@ fun WaslAppNavigation(
                     onOpenDetails = {
                         navController.navigate(Screen.ConversationDetails.createRoute(conversation.id))
                     },
-                    onSendMessage = { text, subId, onResult ->
+                    onSendMessage = { text, subId, targetPhone, onResult ->
                         scope.launch(Dispatchers.IO) {
                             val res = sendMessageUseCase(
                                 conversationId = conversation.id,
                                 plainText = text,
-                                targetPhone = conversation.phoneNumber,
+                                targetPhone = targetPhone,
                                 requestedSubId = subId
                             )
                             withContext(Dispatchers.Main) {
@@ -625,8 +658,18 @@ fun WaslAppNavigation(
                     },
                     onSelectSim = { newSubId ->
                         activeSubId = newSubId
+                        val chosenDigits = YemenPhoneUtils.extractComparableKey(selectedTargetPhone)
+                        val primaryDigits = YemenPhoneUtils.extractComparableKey(conversation.phoneNumber)
                         scope.launch(Dispatchers.IO) {
-                            app.simCardManager.setConversationSimPreference(conversationId, newSubId)
+                            if (chosenDigits == primaryDigits) {
+                                app.simCardManager.setConversationSimPreference(conversationId, newSubId)
+                            } else {
+                                app.database.conversationAlternatePhoneDao().updatePreferredSubscriptionId(
+                                    conversationId = conversationId,
+                                    comparableDigits = chosenDigits,
+                                    subId = newSubId
+                                )
+                            }
                         }
                     },
                     onDeleteMessage = { messageId ->

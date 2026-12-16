@@ -11,6 +11,7 @@ sealed class ProcessChunkResult {
     data class Complete(val sortedChunks: List<MessageChunkEntity>) : ProcessChunkResult()
     object Incomplete : ProcessChunkResult()
     object Conflicted : ProcessChunkResult()
+    object CapacityExceeded : ProcessChunkResult()
 }
 
 @Dao
@@ -18,14 +19,25 @@ interface MessageChunkDao {
 
     companion object {
         const val INITIAL_MAX_TOTAL_CHUNKS = 99
+        const val MAX_UNVERIFIED_CHUNKS_PER_CONVERSATION = 50
+        const val MAX_AMBIGUOUS_CHUNKS = 100
         const val MAX_CHUNKS_PER_CONVERSATION = 200
         const val MAX_TOTAL_CHUNKS_GLOBAL = 1000
 
+        private data class AttemptKey(
+            val conversationId: String,
+            val messageId: String,
+            val attemptId: String,
+            val senderKey: String
+        )
+
         fun isAttemptCompleteAndValid(chunks: List<MessageChunkEntity>): Boolean {
             if (chunks.isEmpty()) return false
-            if (chunks.any { it.isConflicted || it.chunkIndex <= 0 }) {
+            if (chunks.any { it.isConflicted || it.chunkIndex <= 0 || it.senderKey.isBlank() }) {
                 return false
             }
+            val distinctSenders = chunks.map { it.senderKey }.distinct()
+            if (distinctSenders.size != 1) return false
             val expectedTotal = chunks.first().totalChunks
             if (expectedTotal !in 1..INITIAL_MAX_TOTAL_CHUNKS) return false
             if (chunks.any { it.totalChunks != expectedTotal }) return false
@@ -40,6 +52,9 @@ interface MessageChunkDao {
 
     @Query("SELECT * FROM pending_message_chunks WHERE conversationId = :conversationId AND messageId = :messageId AND attemptId = :attemptId ORDER BY chunkIndex ASC")
     suspend fun getChunksForAttempt(conversationId: String, messageId: String, attemptId: String): List<MessageChunkEntity>
+
+    @Query("SELECT * FROM pending_message_chunks WHERE conversationId = :conversationId AND messageId = :messageId AND attemptId = :attemptId AND senderKey = :senderKey ORDER BY chunkIndex ASC")
+    suspend fun getChunksForAttemptBySender(conversationId: String, messageId: String, attemptId: String, senderKey: String): List<MessageChunkEntity>
 
     @Query("SELECT COUNT(*) FROM pending_message_chunks WHERE conversationId = :conversationId AND messageId = :messageId AND attemptId = :attemptId")
     suspend fun getChunkCountForAttempt(conversationId: String, messageId: String, attemptId: String): Int
@@ -65,8 +80,14 @@ interface MessageChunkDao {
     @Query("UPDATE pending_message_chunks SET isConflicted = 1 WHERE conversationId = :conversationId AND messageId = :messageId AND attemptId = :attemptId")
     suspend fun markAttemptConflicted(conversationId: String, messageId: String, attemptId: String): Int
 
+    @Query("UPDATE pending_message_chunks SET isConflicted = 1 WHERE conversationId = :conversationId AND messageId = :messageId AND attemptId = :attemptId AND senderKey = :senderKey")
+    suspend fun markAttemptConflictedBySender(conversationId: String, messageId: String, attemptId: String, senderKey: String): Int
+
     @Query("DELETE FROM pending_message_chunks WHERE conversationId = :conversationId AND messageId = :messageId AND attemptId = :attemptId")
     suspend fun deleteChunksForAttempt(conversationId: String, messageId: String, attemptId: String)
+
+    @Query("DELETE FROM pending_message_chunks WHERE conversationId = :conversationId AND messageId = :messageId AND attemptId = :attemptId AND senderKey = :senderKey")
+    suspend fun deleteChunksForAttemptBySender(conversationId: String, messageId: String, attemptId: String, senderKey: String)
 
     @Query("DELETE FROM pending_message_chunks WHERE conversationId = :conversationId AND messageId = :messageId")
     suspend fun deleteChunksForMessage(conversationId: String, messageId: String)
@@ -95,28 +116,41 @@ interface MessageChunkDao {
 
         var deletedRows = 0
         val groupedAttempts = allChunks.groupBy {
-            Triple(it.conversationId, it.messageId, it.attemptId)
+            AttemptKey(it.conversationId, it.messageId, it.attemptId, it.senderKey)
         }
         for ((attemptKey, chunks) in groupedAttempts) {
             val maxReceivedAt = chunks.maxOf { it.receivedAt }
             if (maxReceivedAt < expiryTimestamp && !isAttemptCompleteAndValid(chunks)) {
-                deleteChunksForAttempt(attemptKey.first, attemptKey.second, attemptKey.third)
+                deleteChunksForAttemptBySender(
+                    attemptKey.conversationId,
+                    attemptKey.messageId,
+                    attemptKey.attemptId,
+                    attemptKey.senderKey
+                )
                 deletedRows += chunks.size
             }
         }
         return deletedRows
     }
 
-    /**
-     * Atomically validates chunk bounds (1..99), detects payload/metadata conflicts,
-     * enforces per-conversation (200) and global (1000) caps while preserving complete
-     * non-conflicted attempts and the current attempt, inserts the chunk, and evaluates completeness.
-     */
     @Transaction
     suspend fun processAndCheckChunkAtomic(
         chunk: MessageChunkEntity
+    ): ProcessChunkResult = processAndCheckChunkAtomic(chunk, emptySet())
+
+    /**
+     * Atomically validates chunk bounds (1..99) and non-blank [senderKey], isolates attempts by
+     * (conversationId, messageId, attemptId, senderKey), enforces ambiguous (100), unverified (50),
+     * per-conversation (200), and global (1000) caps with attempt-level eviction protecting verified
+     * and complete attempts, inserts the chunk, and evaluates completeness.
+     */
+    @Transaction
+    suspend fun processAndCheckChunkAtomic(
+        chunk: MessageChunkEntity,
+        verifiedSenderKeys: Set<String>
     ): ProcessChunkResult {
-        if (chunk.chunkIndex < 1 ||
+        if (chunk.senderKey.isBlank() ||
+            chunk.chunkIndex < 1 ||
             chunk.totalChunks < 1 ||
             chunk.totalChunks > INITIAL_MAX_TOTAL_CHUNKS ||
             chunk.chunkIndex > chunk.totalChunks
@@ -124,14 +158,19 @@ interface MessageChunkDao {
             return ProcessChunkResult.Conflicted
         }
 
-        val existingChunks = getChunksForAttempt(chunk.conversationId, chunk.messageId, chunk.attemptId)
+        val existingChunks = getChunksForAttemptBySender(
+            chunk.conversationId,
+            chunk.messageId,
+            chunk.attemptId,
+            chunk.senderKey
+        )
 
-        // 1. Check if attempt was already marked conflicted
+        // 1. Check if this sender's attempt was already marked conflicted
         if (existingChunks.any { it.isConflicted || it.chunkIndex == 0 }) {
             return ProcessChunkResult.Conflicted
         }
 
-        // 2. Metadata consistency & duplicate-index payload conflict check across chunks of this attempt
+        // 2. Metadata consistency & duplicate-index payload conflict check within this sender's attempt
         val validExisting = existingChunks.filter { it.chunkIndex > 0 }
         if (validExisting.isNotEmpty()) {
             val first = validExisting.first()
@@ -144,8 +183,12 @@ interface MessageChunkDao {
                 chunk.sequenceNumber != first.sequenceNumber ||
                 hasPayloadConflict
             ) {
-                // Conflict detected! Mark all existing chunks of this attempt conflicted without adding a bogus row
-                markAttemptConflicted(chunk.conversationId, chunk.messageId, chunk.attemptId)
+                markAttemptConflictedBySender(
+                    chunk.conversationId,
+                    chunk.messageId,
+                    chunk.attemptId,
+                    chunk.senderKey
+                )
                 return ProcessChunkResult.Conflicted
             }
 
@@ -162,63 +205,158 @@ interface MessageChunkDao {
             }
         }
 
-        // 3. Enforce per-conversation (200) capacity cap before inserting a new chunk
-        if (chunk.localConversationId.isNotBlank()) {
-            val localChunks = getChunksForLocalConversation(chunk.localConversationId)
-            var localCount = localChunks.size
-            if (localCount >= MAX_CHUNKS_PER_CONVERSATION) {
-                val evictableLocal = localChunks
-                    .groupBy { Triple(it.conversationId, it.messageId, it.attemptId) }
+        val isCurrentAttempt = { key: AttemptKey ->
+            key.conversationId == chunk.conversationId &&
+                key.messageId == chunk.messageId &&
+                key.attemptId == chunk.attemptId &&
+                key.senderKey == chunk.senderKey
+        }
+        val isVerifiedSender = chunk.localConversationId.isNotBlank() && chunk.senderKey in verifiedSenderKeys
+
+        // 3a. Ambiguous chunks (multi-candidate resolution pending): isolated cap = 100
+        if (chunk.localConversationId.isBlank()) {
+            val ambiguousChunks = getChunksForLocalConversation("")
+            var ambiguousCount = ambiguousChunks.size
+            if (ambiguousCount >= MAX_AMBIGUOUS_CHUNKS) {
+                val evictableAmbiguous = ambiguousChunks
+                    .groupBy { AttemptKey(it.conversationId, it.messageId, it.attemptId, it.senderKey) }
                     .filter { (key, attemptChunks) ->
-                        !(key.first == chunk.conversationId &&
-                            key.second == chunk.messageId &&
-                            key.third == chunk.attemptId) &&
-                            !isAttemptCompleteAndValid(attemptChunks)
+                        !isCurrentAttempt(key) && !isAttemptCompleteAndValid(attemptChunks)
                     }
                     .entries
                     .sortedBy { it.value.maxOf { item -> item.receivedAt } }
 
+                for ((attemptKey, attemptChunks) in evictableAmbiguous) {
+                    if (ambiguousCount < MAX_AMBIGUOUS_CHUNKS) break
+                    deleteChunksForAttemptBySender(
+                        attemptKey.conversationId,
+                        attemptKey.messageId,
+                        attemptKey.attemptId,
+                        attemptKey.senderKey
+                    )
+                    ambiguousCount -= attemptChunks.size
+                }
+                if (ambiguousCount >= MAX_AMBIGUOUS_CHUNKS) {
+                    return ProcessChunkResult.CapacityExceeded
+                }
+            }
+        } else {
+            // 3b. Per-conversation unverified cap (50) & overall conversation cap (200)
+            val localChunks = getChunksForLocalConversation(chunk.localConversationId)
+            if (!isVerifiedSender) {
+                var unverifiedCount = localChunks.count { it.senderKey !in verifiedSenderKeys }
+                if (unverifiedCount >= MAX_UNVERIFIED_CHUNKS_PER_CONVERSATION) {
+                    val evictableUnverified = localChunks
+                        .filter { it.senderKey !in verifiedSenderKeys }
+                        .groupBy { AttemptKey(it.conversationId, it.messageId, it.attemptId, it.senderKey) }
+                        .filter { (key, attemptChunks) ->
+                            !isCurrentAttempt(key) && !isAttemptCompleteAndValid(attemptChunks)
+                        }
+                        .entries
+                        .sortedBy { it.value.maxOf { item -> item.receivedAt } }
+
+                    for ((attemptKey, attemptChunks) in evictableUnverified) {
+                        if (unverifiedCount < MAX_UNVERIFIED_CHUNKS_PER_CONVERSATION) break
+                        deleteChunksForAttemptBySender(
+                            attemptKey.conversationId,
+                            attemptKey.messageId,
+                            attemptKey.attemptId,
+                            attemptKey.senderKey
+                        )
+                        unverifiedCount -= attemptChunks.size
+                    }
+                    if (unverifiedCount >= MAX_UNVERIFIED_CHUNKS_PER_CONVERSATION) {
+                        return ProcessChunkResult.CapacityExceeded
+                    }
+                }
+            }
+
+            val refreshedLocal = getChunksForLocalConversation(chunk.localConversationId)
+            var localCount = refreshedLocal.size
+            if (localCount >= MAX_CHUNKS_PER_CONVERSATION) {
+                val evictableLocal = refreshedLocal
+                    .groupBy { AttemptKey(it.conversationId, it.messageId, it.attemptId, it.senderKey) }
+                    .filter { (key, attemptChunks) ->
+                        val allowedByVerification = isVerifiedSender || (key.senderKey !in verifiedSenderKeys)
+                        allowedByVerification && !isCurrentAttempt(key) && !isAttemptCompleteAndValid(attemptChunks)
+                    }
+                    .entries
+                    .sortedWith(
+                        compareBy<Map.Entry<AttemptKey, List<MessageChunkEntity>>> {
+                            // Evict unverified attempts before verified ones
+                            if (it.key.senderKey in verifiedSenderKeys) 1 else 0
+                        }.thenBy {
+                            it.value.maxOf { item -> item.receivedAt }
+                        }
+                    )
+
                 for ((attemptKey, attemptChunks) in evictableLocal) {
                     if (localCount < MAX_CHUNKS_PER_CONVERSATION) break
-                    deleteChunksForAttempt(attemptKey.first, attemptKey.second, attemptKey.third)
+                    deleteChunksForAttemptBySender(
+                        attemptKey.conversationId,
+                        attemptKey.messageId,
+                        attemptKey.attemptId,
+                        attemptKey.senderKey
+                    )
                     localCount -= attemptChunks.size
                 }
                 if (localCount >= MAX_CHUNKS_PER_CONVERSATION) {
-                    return ProcessChunkResult.Incomplete
+                    return ProcessChunkResult.CapacityExceeded
                 }
             }
         }
 
-        // 4. Enforce global (1000) capacity cap before inserting a new chunk
+        // 4. Enforce global (1000) capacity cap prioritizing ambiguous/unverified attempts
         val allChunks = getAllChunks()
         var globalCount = allChunks.size
         if (globalCount >= MAX_TOTAL_CHUNKS_GLOBAL) {
             val evictableGlobal = allChunks
-                .groupBy { Triple(it.conversationId, it.messageId, it.attemptId) }
+                .groupBy { AttemptKey(it.conversationId, it.messageId, it.attemptId, it.senderKey) }
                 .filter { (key, attemptChunks) ->
-                    !(key.first == chunk.conversationId &&
-                        key.second == chunk.messageId &&
-                        key.third == chunk.attemptId) &&
-                        !isAttemptCompleteAndValid(attemptChunks)
+                    val entryIsVerified = attemptChunks.any { it.localConversationId.isNotBlank() && it.senderKey in verifiedSenderKeys }
+                    val allowedByVerification = isVerifiedSender || !entryIsVerified
+                    allowedByVerification && !isCurrentAttempt(key) && !isAttemptCompleteAndValid(attemptChunks)
                 }
                 .entries
-                .sortedBy { it.value.maxOf { item -> item.receivedAt } }
+                .sortedWith(
+                    compareBy<Map.Entry<AttemptKey, List<MessageChunkEntity>>> { entry ->
+                        val hasLocal = entry.value.any { it.localConversationId.isNotBlank() }
+                        val isVerifiedEntry = hasLocal && entry.key.senderKey in verifiedSenderKeys
+                        when {
+                            !hasLocal -> 0
+                            !isVerifiedEntry -> 1
+                            else -> 2
+                        }
+                    }.thenBy { entry ->
+                        entry.value.maxOf { item -> item.receivedAt }
+                    }
+                )
 
             for ((attemptKey, attemptChunks) in evictableGlobal) {
                 if (globalCount < MAX_TOTAL_CHUNKS_GLOBAL) break
-                deleteChunksForAttempt(attemptKey.first, attemptKey.second, attemptKey.third)
+                deleteChunksForAttemptBySender(
+                    attemptKey.conversationId,
+                    attemptKey.messageId,
+                    attemptKey.attemptId,
+                    attemptKey.senderKey
+                )
                 globalCount -= attemptChunks.size
             }
             if (globalCount >= MAX_TOTAL_CHUNKS_GLOBAL) {
-                return ProcessChunkResult.Incomplete
+                return ProcessChunkResult.CapacityExceeded
             }
         }
 
         // 5. Insert chunk (never force-conflicted on fresh insert)
         insertChunk(chunk.copy(isConflicted = false))
 
-        // 6. Check completeness and ordering
-        val updatedChunks = getChunksForAttempt(chunk.conversationId, chunk.messageId, chunk.attemptId)
+        // 6. Check completeness and ordering for this specific senderKey
+        val updatedChunks = getChunksForAttemptBySender(
+            chunk.conversationId,
+            chunk.messageId,
+            chunk.attemptId,
+            chunk.senderKey
+        )
         val validChunks = updatedChunks.filter { it.chunkIndex > 0 && !it.isConflicted }
 
         if (validChunks.size == chunk.totalChunks) {

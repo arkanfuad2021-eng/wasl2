@@ -41,7 +41,9 @@ object MessageChunkManager {
         val sequenceNumber: Long,
         val totalChunks: Int,
         val nonce: ByteArray,
-        val fullCiphertextWithTag: ByteArray
+        val fullCiphertextWithTag: ByteArray,
+        val senderKey: String = "",
+        val senderPhone: String? = null
     ) {
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
@@ -142,21 +144,32 @@ object MessageChunkManager {
     suspend fun processIncomingChunk(
         packet: ChatMessagePacket,
         chunkDao: MessageChunkDao,
-        localConversationId: String = packet.conversationId
+        localConversationId: String = packet.conversationId,
+        senderKey: String = "default",
+        senderPhone: String? = null,
+        verifiedSenderKeys: Set<String> = emptySet()
     ): ReassembledMessage? {
+        if (senderKey.isBlank()) return null
+
         val chunkEntity = MessageChunkEntity(
             conversationId = packet.conversationId,
             messageId = packet.messageId,
             attemptId = packet.attemptId,
+            senderKey = senderKey,
             chunkIndex = packet.chunkIndex,
             totalChunks = packet.totalChunks,
             chunkPayloadBase64 = b64Encoder.encodeToString(packet.ciphertextWithTag),
             nonceBase64 = b64Encoder.encodeToString(packet.nonce),
             sequenceNumber = packet.sequenceNumber,
-            localConversationId = localConversationId
+            localConversationId = localConversationId,
+            senderPhone = senderPhone
         )
 
-        val result = chunkDao.processAndCheckChunkAtomic(chunkEntity)
+        val result = if (verifiedSenderKeys.isEmpty()) {
+            chunkDao.processAndCheckChunkAtomic(chunkEntity)
+        } else {
+            chunkDao.processAndCheckChunkAtomic(chunkEntity, verifiedSenderKeys)
+        }
 
         return when (result) {
             is ProcessChunkResult.Complete -> {
@@ -167,6 +180,7 @@ object MessageChunkManager {
                     outputStream.write(sliceBytes)
                 }
                 val fullCiphertext = outputStream.toByteArray()
+                val resolvedSenderPhone = result.sortedChunks.firstOrNull { !it.senderPhone.isNullOrBlank() }?.senderPhone ?: senderPhone
 
                 ReassembledMessage(
                     conversationId = packet.conversationId,
@@ -175,11 +189,14 @@ object MessageChunkManager {
                     sequenceNumber = packet.sequenceNumber,
                     totalChunks = packet.totalChunks,
                     nonce = packet.nonce,
-                    fullCiphertextWithTag = fullCiphertext
+                    fullCiphertextWithTag = fullCiphertext,
+                    senderKey = senderKey,
+                    senderPhone = resolvedSenderPhone
                 )
             }
             is ProcessChunkResult.Conflicted -> null
             is ProcessChunkResult.Incomplete -> null
+            is ProcessChunkResult.CapacityExceeded -> null
         }
     }
 }

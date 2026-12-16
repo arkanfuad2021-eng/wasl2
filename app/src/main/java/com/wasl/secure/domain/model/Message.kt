@@ -27,5 +27,8 @@ data class Message(
     val totalParts: Int = 1,
     val deliveredParts: Int = 0,
     val sessionPacketConvId: String? = null,
-    val handshakeRequestId: String? = null
+    val handshakeRequestId: String? = null,
+    val senderPhone: String? = null,
+    val peerPhone: String? = null,
+    val carrierName: String? = null
 )

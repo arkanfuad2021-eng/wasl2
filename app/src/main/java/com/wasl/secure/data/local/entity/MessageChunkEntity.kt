@@ -9,17 +9,27 @@ import androidx.room.Index
  */
 @Entity(
     tableName = "pending_message_chunks",
-    primaryKeys = ["conversationId", "messageId", "attemptId", "chunkIndex"],
+    primaryKeys = ["conversationId", "messageId", "attemptId", "senderKey", "chunkIndex"],
     indices = [
-        Index(value = ["conversationId", "messageId", "attemptId"]),
-        Index(value = ["receivedAt"]),
-        Index(value = ["localConversationId"], name = "index_pending_message_chunks_localConversationId")
+        Index(
+            value = ["conversationId", "messageId", "attemptId", "senderKey"],
+            name = "index_pending_message_chunks_lookup"
+        ),
+        Index(
+            value = ["receivedAt"],
+            name = "index_pending_message_chunks_receivedAt"
+        ),
+        Index(
+            value = ["localConversationId"],
+            name = "index_pending_message_chunks_localConversationId"
+        )
     ]
 )
 data class MessageChunkEntity(
     val conversationId: String,
     val messageId: String,
     val attemptId: String,             // 4-hex string e.g. "0001", "0002"
+    val senderKey: String,             // Comparable phone digits isolating each sender
     val chunkIndex: Int,               // 1-based index (e.g. 1, 2, 3)
     val totalChunks: Int,              // Total expected chunks
     val chunkPayloadBase64: String,    // Base64 chunk of the ciphertext
@@ -27,5 +37,6 @@ data class MessageChunkEntity(
     val sequenceNumber: Long,
     val receivedAt: Long = System.currentTimeMillis(),
     val localConversationId: String = "",
-    val isConflicted: Boolean = false
+    val isConflicted: Boolean = false,
+    val senderPhone: String? = null    // Normalized sender phone for alternate-phone binding & carrier display
 )

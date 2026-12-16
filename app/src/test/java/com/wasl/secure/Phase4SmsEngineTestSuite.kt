@@ -75,6 +75,20 @@ class Phase4SmsEngineTestSuite {
             .filter { it.conversationId == conversationId && it.messageId == messageId && it.attemptId == attemptId }
             .sortedBy { it.chunkIndex }
 
+        override suspend fun getChunksForAttemptBySender(
+            conversationId: String,
+            messageId: String,
+            attemptId: String,
+            senderKey: String
+        ): List<MessageChunkEntity> = buffer.values
+            .filter {
+                it.conversationId == conversationId &&
+                    it.messageId == messageId &&
+                    it.attemptId == attemptId &&
+                    it.senderKey == senderKey
+            }
+            .sortedBy { it.chunkIndex }
+
         override suspend fun getChunkCountForAttempt(
             conversationId: String,
             messageId: String,
@@ -84,6 +98,20 @@ class Phase4SmsEngineTestSuite {
         override suspend fun deleteChunksForAttempt(conversationId: String, messageId: String, attemptId: String) {
             buffer.entries.removeIf {
                 it.value.conversationId == conversationId && it.value.messageId == messageId && it.value.attemptId == attemptId
+            }
+        }
+
+        override suspend fun deleteChunksForAttemptBySender(
+            conversationId: String,
+            messageId: String,
+            attemptId: String,
+            senderKey: String
+        ) {
+            buffer.entries.removeIf {
+                it.value.conversationId == conversationId &&
+                    it.value.messageId == messageId &&
+                    it.value.attemptId == attemptId &&
+                    it.value.senderKey == senderKey
             }
         }
 
@@ -130,13 +158,21 @@ class Phase4SmsEngineTestSuite {
             conversationId: String,
             messageId: String,
             attemptId: String
+        ): Int = markAttemptConflictedBySender(conversationId, messageId, attemptId, "default")
+
+        override suspend fun markAttemptConflictedBySender(
+            conversationId: String,
+            messageId: String,
+            attemptId: String,
+            senderKey: String
         ): Int {
             var updated = 0
             buffer.entries.forEach { entry ->
                 val value = entry.value
                 if (value.conversationId == conversationId &&
                     value.messageId == messageId &&
-                    value.attemptId == attemptId
+                    value.attemptId == attemptId &&
+                    value.senderKey == senderKey
                 ) {
                     entry.setValue(value.copy(isConflicted = true))
                     updated++

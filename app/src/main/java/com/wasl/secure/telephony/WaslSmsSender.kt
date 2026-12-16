@@ -12,6 +12,7 @@ import com.wasl.secure.core.crypto.AesGcmCipher
 import com.wasl.secure.core.crypto.MonotonicNonceManager
 import com.wasl.secure.core.protocol.ChatMessageCodec
 import com.wasl.secure.core.protocol.ChatMessagePacket
+import com.wasl.secure.core.util.YemenPhoneUtils
 import com.wasl.secure.data.local.WaslDatabase
 import com.wasl.secure.data.local.entity.MessageEntity
 import com.wasl.secure.data.local.entity.OutboundAttemptEntity
@@ -94,6 +95,21 @@ class WaslSmsSender(
     }
 
     /**
+     * Returns the reliable carrier name reported by the local SIM stack for [subscriptionId],
+     * or null when unavailable or generic (never guesses from display labels like SIM 1).
+     */
+    private fun resolveReliableSimCarrierName(subscriptionId: Int): String? {
+        val activeSim = simCardManager.getActiveSimCards().find { it.subscriptionId == subscriptionId } ?: return null
+        val raw = activeSim.carrierName.trim()
+        if (raw.isBlank() || raw == "شبكة خلوية") return null
+        if (raw.matches(Regex("^SIM\\s*\\d+$", RegexOption.IGNORE_CASE))) return null
+        if (raw.equals("No service", ignoreCase = true) || raw.equals("Emergency calls only", ignoreCase = true)) {
+            return null
+        }
+        return raw
+    }
+
+    /**
      * Encrypts, fragments (if needed), and transmits an SMS message.
      * Guaranteed rule from Section 7: ALL chunks are sent from the exact same SIM.
      */
@@ -163,6 +179,8 @@ class WaslSmsSender(
             }
 
             // 6 & 7. Atomically insert parent message AND initial outbound attempt in a single Room transaction
+            val normalizedTargetPhone = YemenPhoneUtils.normalize(targetPhone).ifBlank { targetPhone }
+            val resolvedCarrierName = subscriptionId?.let { resolveReliableSimCarrierName(it) }
             val now = System.currentTimeMillis()
             val messageEntity = MessageEntity(
                 conversationId = conversationId,
@@ -180,7 +198,10 @@ class WaslSmsSender(
                 currentAttemptId = "0001",
                 ciphertextBase64 = Base64.encodeToString(ciphertextWithTag, Base64.NO_WRAP),
                 sessionPacketConvId = packetConvId,
-                handshakeRequestId = handshakeRequestId
+                handshakeRequestId = handshakeRequestId,
+                senderPhone = null,
+                peerPhone = normalizedTargetPhone,
+                carrierName = resolvedCarrierName
             )
             val attemptEntity = OutboundAttemptEntity(
                 conversationId = conversationId,
@@ -324,10 +345,11 @@ class WaslSmsSender(
                 Pair(generatedPackets, reservedAttemptId)
             }
 
-            // Transmit all chunks for new attempt using original SIM; atomically mark FAILED on dispatch error
+            val actualTargetPhone = initialMessage.peerPhone?.takeIf { it.isNotBlank() } ?: targetPhone
+            // Transmit all chunks for new attempt using original SIM & original peerPhone; atomically mark FAILED on dispatch error
             transmitPacketsOrFailAtomic(
                 smsManager = smsManager,
-                targetPhone = targetPhone,
+                targetPhone = actualTargetPhone,
                 conversationId = conversationId,
                 messageId = messageId,
                 attemptId = newAttemptId,

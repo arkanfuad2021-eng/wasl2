@@ -1,7 +1,14 @@
 package com.wasl.secure.core.util
 
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.ContactsContract
+import androidx.core.content.ContextCompat
+
 /**
- * Utility functions for handling, normalizing, and formatting Yemeni phone numbers.
+ * Utility functions for handling, normalizing, classifying, and looking up Yemeni phone numbers.
  * Enforces the strict +967xxxxxxxxx format.
  */
 object YemenPhoneUtils {
@@ -63,5 +70,72 @@ object YemenPhoneUtils {
         val norm = normalize(phone)
         val regex = Regex("""^\+967[7][0-9]{8}$""")
         return regex.matches(norm)
+    }
+
+    /**
+     * Classifies a Yemeni mobile number into its carrier display label based on normalized prefix.
+     * Used strictly for local UI display; never as cryptographic identity proof.
+     */
+    fun classifyYemeniCarrier(phone: String): String? {
+        val norm = normalize(phone)
+        val localNine = when {
+            norm.startsWith(PREFIX_WITH_PLUS) && norm.length == 13 -> norm.substring(4)
+            else -> {
+                val digits = phone.filter { it.isDigit() }
+                if (digits.length == 9 && digits.startsWith("7")) digits else return null
+            }
+        }
+        return when (localNine.take(2)) {
+            "77", "78" -> "Yemen Mobile"
+            "73" -> "YOU"
+            "71" -> "Sabafon"
+            "70" -> "Y"
+            else -> null
+        }
+    }
+
+    /**
+     * Looks up a contact display name in Android Contacts via [ContactsContract.PhoneLookup]
+     * using existing READ_CONTACTS permission without adding new permissions.
+     */
+    fun lookupContactDisplayName(context: Context, phone: String): String? {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            return null
+        }
+        val normalized = normalize(phone)
+        val comparable = extractComparableKey(normalized)
+        if (comparable.isBlank()) return null
+
+        val candidates = linkedSetOf(normalized, comparable, "0$comparable", phone.trim())
+            .filter { it.isNotBlank() }
+
+        for (candidate in candidates) {
+            val uri = Uri.withAppendedPath(
+                ContactsContract.PhoneLookup.CONTENT_FILTER_URI,
+                Uri.encode(candidate)
+            )
+            try {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIdx = cursor.getColumnIndex(ContactsContract.PhoneLookup.DISPLAY_NAME)
+                        if (nameIdx >= 0) {
+                            val name = cursor.getString(nameIdx)?.trim()
+                            if (!name.isNullOrBlank()) return name
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Ignore provider errors and try remaining normalized formats
+            }
+        }
+        return null
     }
 }

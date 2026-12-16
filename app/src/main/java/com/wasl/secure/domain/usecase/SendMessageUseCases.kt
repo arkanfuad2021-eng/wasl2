@@ -1,5 +1,6 @@
 package com.wasl.secure.domain.usecase
 
+import com.wasl.secure.core.util.YemenPhoneUtils
 import com.wasl.secure.data.local.WaslDatabase
 import com.wasl.secure.domain.model.MessageStatus
 import com.wasl.secure.telephony.SimCardManager
@@ -55,7 +56,19 @@ class SendMessageUseCase(
                 )
             }
         } else {
-            val resolved = simCardManager.resolveEffectiveSimForConversation(conversationId)
+            val targetDigits = YemenPhoneUtils.extractComparableKey(targetPhone)
+            val altPrefSubId = if (targetDigits.isNotBlank()) {
+                database.conversationAlternatePhoneDao()
+                    .getByConversationAndDigits(conversationId, targetDigits)
+                    ?.preferredSubscriptionId
+            } else {
+                null
+            }
+            val resolved = if (altPrefSubId != null && activeSims.any { it.subscriptionId == altPrefSubId }) {
+                altPrefSubId
+            } else {
+                simCardManager.resolveEffectiveSimForConversation(conversationId)
+            }
             if (activeSims.none { it.subscriptionId == resolved }) {
                 return@withContext Result.failure(
                     IllegalStateException("لا توجد شريحة اتصال نشطة لإرسال الرسالة")

@@ -6,11 +6,13 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.wasl.secure.data.local.dao.ConversationAlternatePhoneDao
 import com.wasl.secure.data.local.dao.ConversationDao
 import com.wasl.secure.data.local.dao.HandshakeDao
 import com.wasl.secure.data.local.dao.MessageChunkDao
 import com.wasl.secure.data.local.dao.MessageDao
 import com.wasl.secure.data.local.dao.OutboundAttemptDao
+import com.wasl.secure.data.local.entity.ConversationAlternatePhoneEntity
 import com.wasl.secure.data.local.entity.ConversationEntity
 import com.wasl.secure.data.local.entity.HandshakeEntity
 import com.wasl.secure.data.local.entity.MessageChunkEntity
@@ -22,18 +24,20 @@ import net.sqlcipher.database.SupportFactory
 @Database(
     entities = [
         ConversationEntity::class,
+        ConversationAlternatePhoneEntity::class,
         MessageEntity::class,
         HandshakeEntity::class,
         SimPreferenceEntity::class,
         MessageChunkEntity::class,
         OutboundAttemptEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class WaslDatabase : RoomDatabase() {
 
     abstract fun conversationDao(): ConversationDao
+    abstract fun conversationAlternatePhoneDao(): ConversationAlternatePhoneDao
     abstract fun messageDao(): MessageDao
     abstract fun handshakeDao(): HandshakeDao
     abstract fun messageChunkDao(): MessageChunkDao
@@ -417,6 +421,69 @@ abstract class WaslDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Safe migration from Version 4 to Version 5:
+         * - Drops only legacy incomplete pending_message_chunks and recreates the table with senderKey/senderPhone.
+         * - Preserves all conversations, messages, handshake_requests, outbound_attempts, identities, and keys.
+         * - Adds senderPhone, peerPhone, carrierName to messages and creates conversation_alternate_phones.
+         */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("DROP TABLE IF EXISTS pending_message_chunks")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS pending_message_chunks (
+                        conversationId TEXT NOT NULL,
+                        messageId TEXT NOT NULL,
+                        attemptId TEXT NOT NULL,
+                        senderKey TEXT NOT NULL,
+                        chunkIndex INTEGER NOT NULL,
+                        totalChunks INTEGER NOT NULL,
+                        chunkPayloadBase64 TEXT NOT NULL,
+                        nonceBase64 TEXT NOT NULL,
+                        sequenceNumber INTEGER NOT NULL,
+                        receivedAt INTEGER NOT NULL,
+                        localConversationId TEXT NOT NULL,
+                        isConflicted INTEGER NOT NULL,
+                        senderPhone TEXT,
+                        PRIMARY KEY(conversationId, messageId, attemptId, senderKey, chunkIndex)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_pending_message_chunks_lookup ON pending_message_chunks (conversationId, messageId, attemptId, senderKey)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_pending_message_chunks_receivedAt ON pending_message_chunks (receivedAt)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_pending_message_chunks_localConversationId ON pending_message_chunks (localConversationId)"
+                )
+
+                db.execSQL("ALTER TABLE messages ADD COLUMN senderPhone TEXT")
+                db.execSQL("ALTER TABLE messages ADD COLUMN peerPhone TEXT")
+                db.execSQL("ALTER TABLE messages ADD COLUMN carrierName TEXT")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS conversation_alternate_phones (
+                        conversationId TEXT NOT NULL,
+                        phoneNumber TEXT NOT NULL,
+                        comparableDigits TEXT NOT NULL,
+                        contactDisplayName TEXT,
+                        preferredSubscriptionId INTEGER,
+                        verifiedAt INTEGER NOT NULL,
+                        PRIMARY KEY(conversationId, comparableDigits),
+                        FOREIGN KEY(conversationId) REFERENCES conversations(id) ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_conversation_alternate_phones_comparableDigits ON conversation_alternate_phones (comparableDigits)"
+                )
+            }
+        }
+
         fun getInstance(
             context: Context,
             encryptionPassphrase: ByteArray,
@@ -458,7 +525,7 @@ abstract class WaslDatabase : RoomDatabase() {
                 context.applicationContext,
                 WaslDatabase::class.java,
                 DATABASE_NAME
-            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
 
             // Strictly disable destructive migration to protect user data from accidental drops
             // builder.fallbackToDestructiveMigration() is purposefully OMITTED.

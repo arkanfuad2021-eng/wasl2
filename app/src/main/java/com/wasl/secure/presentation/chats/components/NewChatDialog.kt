@@ -22,6 +22,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,6 +32,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -51,8 +53,10 @@ fun NewChatDialog(
     onPickFromContacts: () -> Unit,
     onStartChat: (name: String, phone: String, handshakeMode: HandshakeMode) -> Unit
 ) {
+    val context = LocalContext.current
     val customColors = LocalWaslColors.current
     var name by remember { mutableStateOf("") }
+    var nameEditedByUser by remember { mutableStateOf(false) }
     var localDigits by remember { mutableStateOf("") }
     var nameFocused by remember { mutableStateOf(false) }
     var phoneFocused by remember { mutableStateOf(false) }
@@ -62,6 +66,16 @@ fun NewChatDialog(
 
     val normalizedPhone = YemenPhoneUtils.normalize("+967$localDigits")
     val isValid = localDigits.length >= 9 && normalizedPhone.length >= 10
+
+    LaunchedEffect(localDigits) {
+        if (!nameEditedByUser) {
+            if (localDigits.length == 9) {
+                name = YemenPhoneUtils.lookupContactDisplayName(context, normalizedPhone).orEmpty()
+            } else {
+                name = ""
+            }
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -128,7 +142,10 @@ fun NewChatDialog(
                         }
                         BasicTextField(
                             value = name,
-                            onValueChange = { name = it },
+                            onValueChange = {
+                                name = it
+                                nameEditedByUser = it.isNotBlank()
+                            },
                             singleLine = true,
                             textStyle = MaterialTheme.typography.bodyMedium.copy(
                                 color = customColors.textPrimary

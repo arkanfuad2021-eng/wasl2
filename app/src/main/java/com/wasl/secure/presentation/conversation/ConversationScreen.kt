@@ -74,6 +74,8 @@ import com.wasl.secure.core.theme.WaslEmeraldActive
 import com.wasl.secure.core.theme.WaslRoseReject
 import com.wasl.secure.core.theme.WaslTealPrimary
 import com.wasl.secure.core.theme.isPhoneNumberDisplay
+import com.wasl.secure.core.util.YemenPhoneUtils
+import com.wasl.secure.data.local.entity.ConversationAlternatePhoneEntity
 import com.wasl.secure.domain.model.Conversation
 import com.wasl.secure.domain.model.HandshakeMode
 import com.wasl.secure.domain.model.HandshakeStatus
@@ -217,6 +219,9 @@ fun ConversationScreen(
     messages: List<Message>,
     availableSims: List<SimInfo>,
     currentSubId: Int?,
+    alternatePhones: List<ConversationAlternatePhoneEntity> = emptyList(),
+    selectedTargetPhone: String = conversation.phoneNumber,
+    onSelectTargetPhone: (String) -> Unit = {},
     warnHighSmsParts: Boolean = true,
     isIncomingPendingHandshake: Boolean = false,
     isIncomingAcceptedHandshake: Boolean = false,
@@ -224,7 +229,7 @@ fun ConversationScreen(
     manualAckPayload: String? = null,
     onBackClick: () -> Unit,
     onOpenDetails: () -> Unit = {},
-    onSendMessage: (String, Int?, (Boolean) -> Unit) -> Unit,
+    onSendMessage: (String, Int?, String, (Boolean) -> Unit) -> Unit,
     onSelectSim: (Int) -> Unit,
     onDeleteMessage: (String) -> Unit,
     onInitiateHandshake: () -> Unit,
@@ -275,7 +280,7 @@ fun ConversationScreen(
         val (nextState, dispatch) = draftState.beginSend()
         if (dispatch != null) {
             draftState = nextState
-            onSendMessage(dispatch.text, currentSubId) { isSuccess ->
+            onSendMessage(dispatch.text, currentSubId, selectedTargetPhone) { isSuccess ->
                 draftState = draftState.onSendResult(dispatch.requestId, dispatch.text, isSuccess)
             }
         }
@@ -498,6 +503,56 @@ fun ConversationScreen(
                             }
                             TextButton(onClick = { draftState = draftState.dismissFailedDrafts() }) {
                                 Text("تجاهل", color = customColors.textSecondary)
+                            }
+                        }
+                    }
+
+                    if (alternatePhones.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f))
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "الإرسال إلى:",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = customColors.textSecondary
+                            )
+                            val primarySelected = YemenPhoneUtils.extractComparableKey(selectedTargetPhone) ==
+                                YemenPhoneUtils.extractComparableKey(conversation.phoneNumber)
+                            val primaryCarrier = YemenPhoneUtils.classifyYemeniCarrier(conversation.phoneNumber)
+                            OutlinedButton(
+                                onClick = { onSelectTargetPhone(conversation.phoneNumber) },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = if (primarySelected) customColors.sentBubble.copy(alpha = 0.16f) else androidx.compose.ui.graphics.Color.Transparent,
+                                    contentColor = if (primarySelected) customColors.sentBubble else customColors.textSecondary
+                                )
+                            ) {
+                                Text(
+                                    text = if (primaryCarrier != null) "أساسي ($primaryCarrier)" else "أساسي",
+                                    fontSize = 11.sp
+                                )
+                            }
+                            alternatePhones.forEach { alt ->
+                                val isSelected = YemenPhoneUtils.extractComparableKey(selectedTargetPhone) == alt.comparableDigits
+                                val altCarrier = YemenPhoneUtils.classifyYemeniCarrier(alt.phoneNumber)
+                                OutlinedButton(
+                                    onClick = { onSelectTargetPhone(alt.phoneNumber) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = if (isSelected) customColors.sentBubble.copy(alpha = 0.16f) else androidx.compose.ui.graphics.Color.Transparent,
+                                        contentColor = if (isSelected) customColors.sentBubble else customColors.textSecondary
+                                    )
+                                ) {
+                                    Text(
+                                        text = altCarrier ?: alt.phoneNumber,
+                                        fontSize = 11.sp
+                                    )
+                                }
                             }
                         }
                     }

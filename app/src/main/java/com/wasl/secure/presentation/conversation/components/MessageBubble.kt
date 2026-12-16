@@ -90,6 +90,17 @@ fun MessageBubble(
                     else customColors.textTertiary
                 )
 
+                message.carrierName?.takeIf { it.isNotBlank() }?.let { carrier ->
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = carrier,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontSize = 10.sp,
+                        color = if (isOutgoing) customColors.sentBubbleText.copy(alpha = 0.75f)
+                        else customColors.securityBadgeText
+                    )
+                }
+
                 if (isOutgoing) {
                     Spacer(modifier = Modifier.width(4.dp))
                     when (message.status) {

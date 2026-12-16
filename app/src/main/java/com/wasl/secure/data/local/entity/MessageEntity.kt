@@ -36,5 +36,8 @@ data class MessageEntity(
     val currentAttemptId: String = "0001",
     val ciphertextBase64: String? = null, // Encrypted payload stored permanently to allow retrying without re-encrypting
     val sessionPacketConvId: String? = null,
-    val handshakeRequestId: String? = null
+    val handshakeRequestId: String? = null,
+    val senderPhone: String? = null,  // Actual normalized sender phone for INCOMING messages
+    val peerPhone: String? = null,    // Actual normalized target phone for OUTGOING messages
+    val carrierName: String? = null   // Local carrier label (prefix-based for INCOMING, SIM carrierName for OUTGOING)
 )

@@ -1146,15 +1146,20 @@ class HandshakeSessionCoordinator(
             .filter { it.conversationId == sessionPacketConvId }
         if (allChunks.isEmpty()) return
 
+        val conv = database.conversationDao().getConversationById(conversationId)
+        val primaryKey = conv?.phoneNumber?.let { YemenPhoneUtils.extractComparableKey(it) }.orEmpty()
         val inboundKey = Base64.decode(inboundKeyBase64, Base64.NO_WRAP)
-        val byAttempt = allChunks.groupBy { Pair(it.messageId, it.attemptId) }
+        val byAttempt = allChunks.groupBy { Triple(it.messageId, it.attemptId, it.senderKey) }
 
         for ((key, chunks) in byAttempt) {
-            val (messageId, attemptId) = key
+            val (messageId, attemptId, senderKey) = key
+            if (senderKey.isBlank()) continue
             if (!MessageChunkDao.isAttemptCompleteAndValid(chunks)) continue
 
             val sorted = chunks.sortedBy { it.chunkIndex }
             val first = sorted.first()
+            val actualSenderPhone = sorted.firstOrNull { !it.senderPhone.isNullOrBlank() }?.senderPhone
+            val carrierName = actualSenderPhone?.let { YemenPhoneUtils.classifyYemeniCarrier(it) }
             val out = ByteArrayOutputStream()
             for (chunk in sorted) {
                 out.write(urlB64Decoder.decode(chunk.chunkPayloadBase64))
@@ -1187,22 +1192,47 @@ class HandshakeSessionCoordinator(
                 currentAttemptId = attemptId,
                 ciphertextBase64 = null,
                 sessionPacketConvId = sessionPacketConvId,
-                handshakeRequestId = sessionRequestId
+                handshakeRequestId = sessionRequestId,
+                senderPhone = actualSenderPhone,
+                peerPhone = null,
+                carrierName = carrierName
             )
 
-            val inserted = database.messageDao().insertReassembledMessageAndClearAckIfNew(
-                handshakeDao = database.handshakeDao(),
-                conversationId = conversationId,
-                message = messageEntity,
-                conversationSnippet = plainText,
-                timestamp = now,
-                sessionRequestId = sessionRequestId
-            )
-            if (inserted) {
-                database.messageChunkDao().deleteChunksForMessage(sessionPacketConvId, messageId)
-                notifyEncryptedMessage(conversationId, contactName, plainText)
+            val senderDigits = actualSenderPhone?.let { YemenPhoneUtils.extractComparableKey(it) }.orEmpty()
+            val contactDisplayName = if (actualSenderPhone != null && senderDigits.isNotBlank() && senderDigits != primaryKey) {
+                YemenPhoneUtils.lookupContactDisplayName(context, actualSenderPhone)
             } else {
-                database.messageChunkDao().deleteChunksForAttempt(sessionPacketConvId, messageId, attemptId)
+                null
+            }
+
+            val inserted = database.withTransaction {
+                val newlyInserted = database.messageDao().insertReassembledMessageAndClearAckIfNew(
+                    handshakeDao = database.handshakeDao(),
+                    conversationId = conversationId,
+                    message = messageEntity,
+                    conversationSnippet = plainText,
+                    timestamp = now,
+                    sessionRequestId = sessionRequestId
+                )
+                if (actualSenderPhone != null && senderDigits.isNotBlank() && senderDigits != primaryKey) {
+                    database.conversationAlternatePhoneDao().upsertVerifiedAlternatePhone(
+                        conversationId = conversationId,
+                        phoneNumber = actualSenderPhone,
+                        comparableDigits = senderDigits,
+                        contactDisplayName = contactDisplayName,
+                        verifiedAt = now
+                    )
+                }
+                database.messageChunkDao().deleteChunksForAttemptBySender(
+                    sessionPacketConvId,
+                    messageId,
+                    attemptId,
+                    senderKey
+                )
+                newlyInserted
+            }
+            if (inserted) {
+                notifyEncryptedMessage(conversationId, contactName, plainText)
             }
         }
     }

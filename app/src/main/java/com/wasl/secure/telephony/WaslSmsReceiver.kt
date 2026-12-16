@@ -90,67 +90,184 @@ class WaslSmsReceiver : BroadcastReceiver() {
         val packet = ChatMessageCodec.decode(smsBody) ?: return
         val db = app.database
 
-        // 1. Validate sender phone and couple strictly to packet conversationId BEFORE persisting any chunk
-        val comparableDigits = YemenPhoneUtils.extractComparableKey(fromPhone)
-        if (comparableDigits.isBlank()) return
+        // 1. Validate non-empty senderKey; never store or reassemble under blank senderKey
+        val normalizedFromPhone = YemenPhoneUtils.normalize(fromPhone)
+        val senderKey = YemenPhoneUtils.extractComparableKey(normalizedFromPhone)
+        if (senderKey.isBlank() || normalizedFromPhone.isBlank()) return
 
-        val convByPhone = db.conversationDao().getConversationByComparableDigits(comparableDigits) ?: return
+        // 2. Resolve eligible non-KEY_CHANGED_ALERT session candidates by packet.conversationId
         val packetCandidates = db.conversationDao().findConversationsByPacketConvId(packet.conversationId)
-        val conv = packetCandidates.firstOrNull { it.id == convByPhone.id } ?: return
+        if (packetCandidates.isEmpty()) return
 
-        // Prohibit processing or buffering if identity has changed
-        if (conv.identityState == "KEY_CHANGED_ALERT" || conv.handshakeStatus == "KEY_CHANGED_ALERT") {
-            return
+        val eligibleCandidates = packetCandidates.filter { candidate ->
+            if (candidate.identityState == "KEY_CHANGED_ALERT" || candidate.handshakeStatus == "KEY_CHANGED_ALERT") {
+                false
+            } else {
+                val isActive = packet.conversationId == candidate.sharedPacketConvId && candidate.handshakeStatus == "READY"
+                val isEarlyS1 = packet.conversationId == candidate.sharedPacketConvId &&
+                    candidate.handshakeStatus in listOf("PENDING_CONFIRM_SEND", "AWAITING_ACK")
+                val isEarlyS2 = !candidate.pendingRekeySharedPacketConvId.isNullOrBlank() &&
+                    packet.conversationId == candidate.pendingRekeySharedPacketConvId
+                val isPreviousS1 = !candidate.previousSharedPacketConvId.isNullOrBlank() &&
+                    packet.conversationId == candidate.previousSharedPacketConvId
+                isActive || isEarlyS1 || isEarlyS2 || isPreviousS1
+            }
         }
+        if (eligibleCandidates.isEmpty()) return
 
-        // 2. Purge expired incomplete/conflicted attempts (>24h), preserving complete undrained attempts
+        // 3. Purge expired incomplete/conflicted attempts (>24h), preserving complete undrained attempts
         db.messageChunkDao().purgeExpiredAttemptsAtomic(
             System.currentTimeMillis() - MessageChunkManager.CHUNK_EXPIRY_MS
         )
 
-        // 3. Classify session: active (READY or early AWAITING_ACK), pending S2 (early before ACK2), or previous S1
-        val isPendingEarlyS1 = packet.conversationId == conv.sharedPacketConvId &&
-            conv.handshakeStatus in listOf("PENDING_CONFIRM_SEND", "AWAITING_ACK")
-        val isPendingEarlyS2 = !conv.pendingRekeySharedPacketConvId.isNullOrBlank() &&
-            packet.conversationId == conv.pendingRekeySharedPacketConvId
+        if (eligibleCandidates.size == 1) {
+            val conv = eligibleCandidates.first()
+            val primaryKey = YemenPhoneUtils.extractComparableKey(conv.phoneNumber)
+            val altKeys = db.conversationAlternatePhoneDao().getForConversation(conv.id)
+                .map { it.comparableDigits }
+            val verifiedSenderKeys = (listOf(primaryKey) + altKeys).filter { it.isNotBlank() }.toSet()
 
-        if (isPendingEarlyS1 || isPendingEarlyS2) {
-            // Buffer encrypted chunks only; never decrypt or display before ACK completes READY transition
-            MessageChunkManager.processIncomingChunk(packet, db.messageChunkDao(), conv.id)
+            val isPendingEarlyS1 = packet.conversationId == conv.sharedPacketConvId &&
+                conv.handshakeStatus in listOf("PENDING_CONFIRM_SEND", "AWAITING_ACK")
+            val isPendingEarlyS2 = !conv.pendingRekeySharedPacketConvId.isNullOrBlank() &&
+                packet.conversationId == conv.pendingRekeySharedPacketConvId
+
+            if (isPendingEarlyS1 || isPendingEarlyS2) {
+                // Buffer encrypted chunks only; never decrypt or bind alternate phone before ACK completes READY
+                MessageChunkManager.processIncomingChunk(
+                    packet = packet,
+                    chunkDao = db.messageChunkDao(),
+                    localConversationId = conv.id,
+                    senderKey = senderKey,
+                    senderPhone = normalizedFromPhone,
+                    verifiedSenderKeys = verifiedSenderKeys
+                )
+                return
+            }
+
+            val (inboundKeyB64, matchedRequestId) = when {
+                packet.conversationId == conv.sharedPacketConvId && conv.handshakeStatus == "READY" ->
+                    Pair(conv.inboundSessionKeyBase64, conv.currentRequestId)
+                !conv.previousSharedPacketConvId.isNullOrBlank() &&
+                    packet.conversationId == conv.previousSharedPacketConvId ->
+                    Pair(conv.previousInboundSessionKeyBase64, conv.previousRequestId)
+                else -> return
+            }
+            if (inboundKeyB64.isNullOrBlank() || matchedRequestId.isNullOrBlank()) return
+
+            val reassembled = MessageChunkManager.processIncomingChunk(
+                packet = packet,
+                chunkDao = db.messageChunkDao(),
+                localConversationId = conv.id,
+                senderKey = senderKey,
+                senderPhone = normalizedFromPhone,
+                verifiedSenderKeys = verifiedSenderKeys
+            ) ?: return
+
+            val inboundKey = Base64.decode(inboundKeyB64, Base64.NO_WRAP)
+            val aad = reassembled.getParentAad()
+            val decryptedBytes = try {
+                AesGcmCipher.decrypt(inboundKey, reassembled.nonce, reassembled.fullCiphertextWithTag, aad)
+            } catch (_: Exception) {
+                // If unverified sender failed authentication, delete its chunks immediately
+                if (senderKey !in verifiedSenderKeys) {
+                    db.messageChunkDao().deleteChunksForAttemptBySender(
+                        reassembled.conversationId,
+                        reassembled.messageId,
+                        reassembled.attemptId,
+                        reassembled.senderKey
+                    )
+                }
+                return
+            }
+
+            persistVerifiedDecryptedMessageAtomic(
+                context = context,
+                db = db,
+                conv = conv,
+                reassembled = reassembled,
+                plainText = String(decryptedBytes, Charsets.UTF_8),
+                matchedRequestId = matchedRequestId
+            )
             return
         }
 
-        val (inboundKeyB64, matchedRequestId) = when {
-            packet.conversationId == conv.sharedPacketConvId && conv.handshakeStatus == "READY" -> {
-                Pair(conv.inboundSessionKeyBase64, conv.currentRequestId)
-            }
-            !conv.previousSharedPacketConvId.isNullOrBlank() &&
-                packet.conversationId == conv.previousSharedPacketConvId -> {
-                Pair(conv.previousInboundSessionKeyBase64, conv.previousRequestId)
-            }
-            else -> return
-        }
+        // Multi-candidate resolution (e.g. previousSharedPacketConvId): buffer in isolated ambiguous bucket (localConversationId = "")
+        // and require decisive single-candidate AES-GCM verification before persisting or binding senderPhone.
+        val reassembled = MessageChunkManager.processIncomingChunk(
+            packet = packet,
+            chunkDao = db.messageChunkDao(),
+            localConversationId = "",
+            senderKey = senderKey,
+            senderPhone = normalizedFromPhone,
+            verifiedSenderKeys = emptySet()
+        ) ?: return
 
-        if (inboundKeyB64.isNullOrBlank() || matchedRequestId.isNullOrBlank()) return
-        val inboundKey = Base64.decode(inboundKeyB64, Base64.NO_WRAP)
-
-        // 4. Buffer chunk and reassemble if complete
-        val reassembled = MessageChunkManager.processIncomingChunk(packet, db.messageChunkDao(), conv.id)
-            ?: return
-
-        // 5. Decrypt and authenticate reassembled ciphertext using AES-256-GCM
         val aad = reassembled.getParentAad()
-        val decryptedBytes = try {
-            AesGcmCipher.decrypt(inboundKey, reassembled.nonce, reassembled.fullCiphertextWithTag, aad)
-        } catch (e: Exception) {
-            // Decryption or authentication failed; retain chunks in DB without clearing ACK
-            return
+        data class DecryptedMatch(
+            val conv: ConversationEntity,
+            val plainText: String,
+            val matchedRequestId: String
+        )
+
+        val matches = mutableListOf<DecryptedMatch>()
+        for (candidate in eligibleCandidates) {
+            val (keyB64, reqId) = when {
+                packet.conversationId == candidate.sharedPacketConvId && candidate.handshakeStatus == "READY" ->
+                    Pair(candidate.inboundSessionKeyBase64, candidate.currentRequestId)
+                !candidate.previousSharedPacketConvId.isNullOrBlank() &&
+                    packet.conversationId == candidate.previousSharedPacketConvId ->
+                    Pair(candidate.previousInboundSessionKeyBase64, candidate.previousRequestId)
+                else -> Pair(null, null)
+            }
+            if (keyB64.isNullOrBlank() || reqId.isNullOrBlank()) continue
+            val decrypted = try {
+                AesGcmCipher.decrypt(
+                    Base64.decode(keyB64, Base64.NO_WRAP),
+                    reassembled.nonce,
+                    reassembled.fullCiphertextWithTag,
+                    aad
+                )
+            } catch (_: Exception) {
+                null
+            }
+            if (decrypted != null) {
+                matches.add(DecryptedMatch(candidate, String(decrypted, Charsets.UTF_8), reqId))
+            }
         }
 
-        val plainText = String(decryptedBytes, Charsets.UTF_8)
-        val now = System.currentTimeMillis()
+        if (matches.size == 1) {
+            val match = matches.first()
+            persistVerifiedDecryptedMessageAtomic(
+                context = context,
+                db = db,
+                conv = match.conv,
+                reassembled = reassembled,
+                plainText = match.plainText,
+                matchedRequestId = match.matchedRequestId
+            )
+        } else {
+            // 0 matches (forged) or >1 matches (ambiguous): delete ambiguous attempt completely without mutating any conversation
+            db.messageChunkDao().deleteChunksForAttemptBySender(
+                reassembled.conversationId,
+                reassembled.messageId,
+                reassembled.attemptId,
+                reassembled.senderKey
+            )
+        }
+    }
 
-        // 6. Construct complete message entity bound to the decrypting session
+    private suspend fun persistVerifiedDecryptedMessageAtomic(
+        context: Context,
+        db: com.wasl.secure.data.local.WaslDatabase,
+        conv: ConversationEntity,
+        reassembled: MessageChunkManager.ReassembledMessage,
+        plainText: String,
+        matchedRequestId: String
+    ) {
+        val now = System.currentTimeMillis()
+        val actualSenderPhone = reassembled.senderPhone?.takeIf { it.isNotBlank() }
+        val carrierName = actualSenderPhone?.let { YemenPhoneUtils.classifyYemeniCarrier(it) }
         val messageEntity = MessageEntity(
             conversationId = conv.id,
             id = reassembled.messageId,
@@ -167,22 +284,49 @@ class WaslSmsReceiver : BroadcastReceiver() {
             currentAttemptId = reassembled.attemptId,
             ciphertextBase64 = null,
             sessionPacketConvId = reassembled.conversationId,
-            handshakeRequestId = matchedRequestId
+            handshakeRequestId = matchedRequestId,
+            senderPhone = actualSenderPhone,
+            peerPhone = null,
+            carrierName = carrierName
         )
 
-        // 7. Atomically insert message and (only if newly inserted) clear ACK recovery for matchedRequestId
-        val isNewlyInserted = db.messageDao().insertReassembledMessageAndClearAckIfNew(
-            handshakeDao = db.handshakeDao(),
-            conversationId = conv.id,
-            message = messageEntity,
-            conversationSnippet = plainText,
-            timestamp = now,
-            sessionRequestId = matchedRequestId
-        )
+        val primaryKey = YemenPhoneUtils.extractComparableKey(conv.phoneNumber)
+        val senderDigits = actualSenderPhone?.let { YemenPhoneUtils.extractComparableKey(it) }.orEmpty()
+        val contactDisplayName = if (actualSenderPhone != null && senderDigits.isNotBlank() && senderDigits != primaryKey) {
+            YemenPhoneUtils.lookupContactDisplayName(context, actualSenderPhone)
+        } else {
+            null
+        }
+
+        val isNewlyInserted = db.withTransaction {
+            val inserted = db.messageDao().insertReassembledMessageAndClearAckIfNew(
+                handshakeDao = db.handshakeDao(),
+                conversationId = conv.id,
+                message = messageEntity,
+                conversationSnippet = plainText,
+                timestamp = now,
+                sessionRequestId = matchedRequestId
+            )
+            if (actualSenderPhone != null && senderDigits.isNotBlank() && senderDigits != primaryKey) {
+                db.conversationAlternatePhoneDao().upsertVerifiedAlternatePhone(
+                    conversationId = conv.id,
+                    phoneNumber = actualSenderPhone,
+                    comparableDigits = senderDigits,
+                    contactDisplayName = contactDisplayName,
+                    verifiedAt = now
+                )
+            }
+            // Delete ONLY this consumed attempt by full 4-part key (conversationId, messageId, attemptId, senderKey)
+            db.messageChunkDao().deleteChunksForAttemptBySender(
+                conversationId = reassembled.conversationId,
+                messageId = reassembled.messageId,
+                attemptId = reassembled.attemptId,
+                senderKey = reassembled.senderKey
+            )
+            inserted
+        }
 
         if (isNewlyInserted) {
-            db.messageChunkDao().deleteChunksForMessage(reassembled.conversationId, reassembled.messageId)
-
             val notificationHelper = NotificationHelper(context)
             val hideContentPref = WaslPreferences(context).isHideNotificationContentEnabled()
             notificationHelper.showIncomingMessageNotification(
@@ -190,12 +334,6 @@ class WaslSmsReceiver : BroadcastReceiver() {
                 senderName = conv.contactName,
                 decryptedContent = plainText,
                 hideContent = hideContentPref
-            )
-        } else {
-            db.messageChunkDao().deleteChunksForAttempt(
-                conversationId = reassembled.conversationId,
-                messageId = reassembled.messageId,
-                attemptId = reassembled.attemptId
             )
         }
     }
