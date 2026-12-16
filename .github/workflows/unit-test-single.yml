@@ -1,7 +1,8 @@
 name: Run Single Unit Test
 
 on:
-  workflow_dispatch:
+  push:
+    branches: [ ci/multi-phone-verify ]
 
 jobs:
   unit-test:
