@@ -3,7 +3,6 @@ package com.wasl.secure
 import android.Manifest
 import android.app.Application
 import android.content.Context
-import android.database.MatrixCursor
 import android.net.Uri
 import android.provider.ContactsContract
 import android.telephony.SubscriptionManager
@@ -51,6 +50,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.fakes.RoboCursor
 import org.robolectric.shadows.ShadowContentResolver
 import org.robolectric.shadows.ShadowSubscriptionManager
 import java.io.File
@@ -1001,8 +1001,9 @@ class Phase5MultiPhoneCarrierTest {
         // 1. PhoneLookup with Robolectric MatrixCursor
         val shadowResolver: ShadowContentResolver = Shadows.shadowOf(context.contentResolver)
         val lookupUri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode("+967770000099"))
-        val cursor = MatrixCursor(arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME)).apply {
-            addRow(arrayOf("سعيد اليمن"))
+        val cursor = RoboCursor().apply {
+            setColumnNames(listOf(ContactsContract.PhoneLookup.DISPLAY_NAME))
+            setResults(arrayOf(arrayOf<Any?>("سعيد اليمن")))
         }
         shadowResolver.setCursor(lookupUri, cursor)
         assertEquals("سعيد اليمن", YemenPhoneUtils.lookupContactDisplayName(context, "+967770000099"))

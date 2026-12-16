@@ -535,10 +535,10 @@ class Phase3MessagingSecurityTest {
         val packetConvId = "0123456789abcdef"
 
         mockChunkDao.insertChunk(
-            MessageChunkEntity(packetConvId, "1111111111111111", "0001", 1, 2, "OLD", "n", 1L, expiredTime)
+            MessageChunkEntity(packetConvId, "1111111111111111", "0001", "770000001", 1, 2, "OLD", "n", 1L, expiredTime)
         )
         mockChunkDao.insertChunk(
-            MessageChunkEntity(packetConvId, "2222222222222222", "0001", 1, 2, "NEW", "n", 2L, recentTime)
+            MessageChunkEntity(packetConvId, "2222222222222222", "0001", "770000001", 1, 2, "NEW", "n", 2L, recentTime)
         )
         mockChunkDao.deleteExpiredChunks(now - MessageChunkManager.CHUNK_EXPIRY_MS)
 
