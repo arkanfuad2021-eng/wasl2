@@ -100,7 +100,7 @@ class Phase5MultiPhoneCarrierTest {
     }
 
     private fun attachDbToWaslApp(targetDb: WaslDatabase): WaslApplication {
-        val app = context.applicationContext as WaslApplication
+        val app = WaslApplication()
         WaslApplication::class.java.getDeclaredField("database").apply {
             isAccessible = true
             set(app, targetDb)
@@ -272,7 +272,6 @@ class Phase5MultiPhoneCarrierTest {
                                 ackSendStatus TEXT
                             )
                         """.trimIndent())
-                        db.execSQL("CREATE INDEX IF NOT EXISTS index_handshake_requests_conversationId ON handshake_requests(conversationId)")
 
                         db.execSQL("""
                             CREATE TABLE IF NOT EXISTS outbound_attempts (
