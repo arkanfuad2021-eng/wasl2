@@ -6,7 +6,7 @@ on:
 
 jobs:
   unit-test:
-    name: Run Phase5MultiPhoneCarrierTest (JDK 17)
+    name: Run Phase3MessagingSecurityTest (JDK 17)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -33,18 +33,18 @@ jobs:
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
 
       - name: Verify Target Test File Exists
-        run: test -f "app/src/test/java/com/wasl/secure/Phase5MultiPhoneCarrierTest.kt"
+        run: test -f "app/src/test/java/com/wasl/secure/Phase3MessagingSecurityTest.kt"
 
       - name: Make Gradle Wrapper Executable
         run: chmod +x gradlew
 
-      - name: Run Phase5MultiPhoneCarrierTest
-        run: ./gradlew testDebugUnitTest --tests "com.wasl.secure.Phase5MultiPhoneCarrierTest" --no-daemon --stacktrace
+      - name: Run Phase3MessagingSecurityTest
+        run: ./gradlew testDebugUnitTest --tests "com.wasl.secure.Phase3MessagingSecurityTest" --no-daemon --stacktrace
 
       - name: Upload Single Unit Test Reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: WASL-Phase5MultiPhoneCarrierTest-Reports
+          name: WASL-Phase3MessagingSecurityTest-Reports
           path: app/build/reports/tests/testDebugUnitTest/
           if-no-files-found: warn
