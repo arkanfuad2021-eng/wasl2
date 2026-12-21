@@ -6,7 +6,7 @@ on:
 
 jobs:
   unit-test:
-    name: Run Phase3AutoScrollAndSimTest (JDK 17)
+    name: Run Phase5HandshakeBehaviorTest (JDK 17)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -33,18 +33,18 @@ jobs:
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
 
       - name: Verify Target Test File Exists
-        run: test -f "app/src/test/java/com/wasl/secure/Phase3AutoScrollAndSimTest.kt"
+        run: test -f "app/src/test/java/com/wasl/secure/Phase5HandshakeBehaviorTest.kt"
 
       - name: Make Gradle Wrapper Executable
         run: chmod +x gradlew
 
-      - name: Run Phase3AutoScrollAndSimTest
-        run: ./gradlew testDebugUnitTest --tests "com.wasl.secure.Phase3AutoScrollAndSimTest" --no-daemon --stacktrace
+      - name: Run Phase5HandshakeBehaviorTest
+        run: ./gradlew testDebugUnitTest --tests "com.wasl.secure.Phase5HandshakeBehaviorTest" --no-daemon --stacktrace
 
       - name: Upload Single Unit Test Reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: WASL-Phase3AutoScrollAndSimTest-Reports
+          name: WASL-Phase5HandshakeBehaviorTest-Reports
           path: app/build/reports/tests/testDebugUnitTest/
           if-no-files-found: warn
