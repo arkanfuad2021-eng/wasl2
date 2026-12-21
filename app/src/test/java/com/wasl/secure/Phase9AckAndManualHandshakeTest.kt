@@ -463,11 +463,32 @@ class Phase9AckAndManualHandshakeTest {
                 })
                 .build()
         )
-        helper.writableDatabase.close()
-        helper.close()
+        val dbV4 = helper.writableDatabase
+        try {
+            WaslDatabase.MIGRATION_3_4.migrate(dbV4)
+            dbV4.version = 4
+            assertEquals(4, dbV4.version)
+            dbV4.query(
+                "SELECT chunkIndex, isConflicted, localConversationId FROM pending_message_chunks WHERE conversationId = 'conv-alert-1' AND messageId = 'msg1' AND attemptId = '0001'"
+            ).use { cursor ->
+                assertEquals(1, cursor.count)
+                assertTrue(cursor.moveToFirst())
+                assertEquals(1, cursor.getInt(0))
+                assertEquals(1, cursor.getInt(1))
+                assertEquals("conv-alert-1", cursor.getString(2))
+            }
+        } finally {
+            dbV4.close()
+            helper.close()
+        }
 
         val migratedDb = Room.databaseBuilder(context, WaslDatabase::class.java, dbFile.absolutePath)
-            .addMigrations(WaslDatabase.MIGRATION_1_2, WaslDatabase.MIGRATION_2_3, WaslDatabase.MIGRATION_3_4)
+            .addMigrations(
+                WaslDatabase.MIGRATION_1_2,
+                WaslDatabase.MIGRATION_2_3,
+                WaslDatabase.MIGRATION_3_4,
+                WaslDatabase.MIGRATION_4_5
+            )
             .allowMainThreadQueries()
             .build()
 
@@ -484,11 +505,7 @@ class Phase9AckAndManualHandshakeTest {
                 assertEquals("EXPIRED", legacyConv.handshakeStatus)
                 assertEquals("EXPIRED", legacyReq.status)
 
-                val chunks = migratedDb.messageChunkDao().getChunksForAttempt("conv-alert-1", "msg1", "0001")
-                assertEquals(1, chunks.size)
-                assertEquals(1, chunks[0].chunkIndex)
-                assertTrue(chunks[0].isConflicted)
-                assertEquals("conv-alert-1", chunks[0].localConversationId)
+                assertTrue(migratedDb.messageChunkDao().getAllChunks().isEmpty())
             }
         } finally {
             migratedDb.close()
@@ -715,7 +732,12 @@ class Phase9AckAndManualHandshakeTest {
         helper.close()
 
         val migratedDb = Room.databaseBuilder(context, WaslDatabase::class.java, dbFile.absolutePath)
-            .addMigrations(WaslDatabase.MIGRATION_1_2, WaslDatabase.MIGRATION_2_3, WaslDatabase.MIGRATION_3_4)
+            .addMigrations(
+                WaslDatabase.MIGRATION_1_2,
+                WaslDatabase.MIGRATION_2_3,
+                WaslDatabase.MIGRATION_3_4,
+                WaslDatabase.MIGRATION_4_5
+            )
             .allowMainThreadQueries()
             .build()
 
